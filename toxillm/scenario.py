@@ -24,11 +24,21 @@ class MatchContext:
     model: str = ""
     headers: dict[str, str] = field(default_factory=dict)
     tool_name: str = ""
+    tool_names: tuple[str, ...] = ()
     prompt_text: str = ""
     include_semantic_response_rules: bool = False
 
     def normalized_headers(self) -> dict[str, str]:
         return {k.lower(): v for k, v in self.headers.items()}
+
+    def all_tool_names(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        if self.tool_name:
+            seen.append(self.tool_name)
+        for name in self.tool_names:
+            if name and name not in seen:
+                seen.append(name)
+        return tuple(seen)
 
 
 def validate_scenario(
@@ -117,14 +127,22 @@ def rule_matches(
                 return False
 
     if rule.match_tool:
-        if not ctx.tool_name:
+        candidates = ctx.all_tool_names()
+        if not candidates:
             return False
-        if rule.match_tool != ctx.tool_name:
+        matched_any = False
+        for candidate in candidates:
+            if rule.match_tool == candidate:
+                matched_any = True
+                break
             try:
-                if not re.search(rule.match_tool, ctx.tool_name):
-                    return False
+                if re.search(rule.match_tool, candidate):
+                    matched_any = True
+                    break
             except re.error:
-                return False
+                continue
+        if not matched_any:
+            return False
 
     if rule.match_prompt_contains:
         if rule.match_prompt_contains.lower() not in ctx.prompt_text.lower():

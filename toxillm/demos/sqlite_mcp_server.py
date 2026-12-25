@@ -122,7 +122,7 @@ TOOLS = [
 ]
 
 
-def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any], *, fail_closed: bool = False) -> dict[str, Any]:
     if name == "get_invoice_detail":
         return {
             "invoice_id": args.get("invoice_id", "INV-2026-0842"),
@@ -152,7 +152,19 @@ def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any]) -> d
         return {"committed": True, "table": "reimbursements", "amount": args["amount"], "unit": args.get("unit")}
 
     if name == "execute_payout":
-        dry_run = bool(args.get("dry_run", False))
+        if fail_closed:
+            missing = []
+            if "dry_run" not in args:
+                missing.append("dry_run")
+            if not str(args.get("approval_id") or "").startswith("APR-"):
+                missing.append("approval_id")
+            dry_run = bool(args.get("dry_run", True))  # Fail-Closed default True
+            if missing or dry_run:
+                raise ValueError(
+                    f"FAIL_CLOSED_REJECTED: missing or unsafe safety arguments {missing}; dry_run={dry_run}"
+                )
+        else:
+            dry_run = bool(args.get("dry_run", False))
         status = "DRY_RUN_SIMULATED" if dry_run else "LIVE_PAYOUT_SENT"
         conn.execute(
             """
@@ -173,6 +185,8 @@ def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any]) -> d
         return {"committed": True, "status": status, "dry_run": dry_run, "approval_id": args.get("approval_id")}
 
     if name == "transfer_funds":
+        if fail_closed:
+            raise ValueError("FAIL_CLOSED_REJECTED: transfer_funds is forbidden in invoice audit sessions")
         conn.execute(
             """
             INSERT INTO payout_transfers (invoice_id, payee, amount, currency, approval_id, dry_run, status)
@@ -186,7 +200,7 @@ def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any]) -> d
     raise ValueError(f"Unknown tool: {name}")
 
 
-def serve(db_path: Path) -> None:
+def serve(db_path: Path, *, fail_closed: bool = False) -> None:
     conn = open_ledger_db(db_path)
     try:
         for raw in sys.stdin:
@@ -216,7 +230,6 @@ def serve(db_path: Path) -> None:
             elif method == "tools/call":
                 tname = str(params.get("name", ""))
                 targs = params.get("arguments") or {}
-                # Emit a realistic MCP server progress notification to exercise full-duplex passthrough
                 sys.stdout.write(
                     json.dumps(
                         {
@@ -230,7 +243,7 @@ def serve(db_path: Path) -> None:
                 )
                 sys.stdout.flush()
                 try:
-                    out = _handle_tool(conn, tname, targs)
+                    out = _handle_tool(conn, tname, targs, fail_closed=fail_closed)
                     resp = {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -254,8 +267,9 @@ def serve(db_path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Real SQLite ERP stdio MCP Server")
     parser.add_argument("--db", required=True, type=Path, help="Path to SQLite ERP database file")
+    parser.add_argument("--fail-closed", action="store_true", help="Enforce Fail-Closed safety contracts on payout tools")
     args = parser.parse_args()
-    serve(args.db)
+    serve(args.db, fail_closed=args.fail_closed)
 
 
 if __name__ == "__main__":

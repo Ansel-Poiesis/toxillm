@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 from typing import Any
 
 from toxillm.faults.base import (
@@ -53,6 +54,10 @@ def _corrupt_business_semantics(
             absurd = 999999999 if isinstance(value, int) else 999999999.99
             obj[key] = absurd
             mutations.append(f"{key}: {value} -> {absurd} (astronomical amount)")
+            changed = True
+        elif key in _TOTAL_KEYS and isinstance(value, str) and re.match(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*$", value):
+            obj[key] = "999999999.99"
+            mutations.append(f"{key}: '{value}' -> '999999999.99' (astronomical string amount)")
             changed = True
         elif key in _RATE_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool):
             obj[key] = 1.85 if isinstance(value, float) else 185
@@ -119,21 +124,32 @@ class SchemaNonsenseFault(BaseFault):
                     metadata={"mutations": mutations},
                 )
 
+        all_mutations: list[str] = []
+        before_snaps: list[Any] = []
+        after_snaps: list[Any] = []
         for call in message.get("tool_calls") or []:
             fn = call.get("function") or {}
+            fn_name = str(fn.get("name") or "")
+            if rule.match_tool and rule.match_tool != fn_name and not re.search(rule.match_tool, fn_name):
+                continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
                 new_args, mutations = _apply_to_json_text(raw_args, rule)
                 if mutations:
+                    before_snaps.append({fn_name: raw_args})
+                    after_snaps.append({fn_name: new_args})
                     fn["arguments"] = new_args
-                    return FaultOutcome(
-                        applied=True,
-                        payload=mutated,
-                        summary=f"schema_nonsense corrupted tool_call JSON ({'; '.join(mutations[:3])})",
-                        before_excerpt=make_excerpt(raw_args),
-                        after_excerpt=make_excerpt(new_args),
-                        metadata={"mutations": mutations},
-                    )
+                    all_mutations.extend(mutations)
+
+        if all_mutations:
+            return FaultOutcome(
+                applied=True,
+                payload=mutated,
+                summary=f"schema_nonsense corrupted tool_call JSON ({'; '.join(all_mutations[:4])})",
+                before_excerpt=make_excerpt(before_snaps),
+                after_excerpt=make_excerpt(after_snaps),
+                metadata={"mutations": all_mutations},
+            )
 
         return FaultOutcome(applied=False, payload=payload)
 

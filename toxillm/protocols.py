@@ -512,9 +512,12 @@ def responses_to_sse_chunks(resp_payload: dict[str, Any], chunk_size: int = 24) 
 
 
 def responses_sse_to_normalized_chat(chunks: list[str], *, default_model: str = "gpt-4o") -> dict[str, Any]:
-    """Reassemble OpenAI Responses SSE frames into a normalized Chat Completion payload."""
+    """Reassemble OpenAI Responses SSE frames (text & streamed function_calls) into normalized Chat JSON."""
     text_parts: list[str] = []
     completed_resp: dict[str, Any] | None = None
+    fn_calls: dict[str, dict[str, Any]] = {}
+    fn_order: list[str] = []
+
     for raw in chunks:
         for line in raw.splitlines():
             line = line.strip()
@@ -527,16 +530,52 @@ def responses_sse_to_normalized_chat(chunks: list[str], *, default_model: str = 
             etype = evt.get("type")
             if etype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
                 text_parts.append(evt["delta"])
+            elif etype == "response.output_item.added":
+                item = evt.get("item") or {}
+                if item.get("type") == "function_call":
+                    cid = str(item.get("call_id") or item.get("id") or f"call_{len(fn_order)}")
+                    if cid not in fn_calls:
+                        fn_order.append(cid)
+                        fn_calls[cid] = {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": str(item.get("name") or ""),
+                                "arguments": str(item.get("arguments") or ""),
+                            },
+                        }
+            elif etype == "response.function_call_arguments.delta":
+                cid = str(evt.get("call_id") or evt.get("item_id") or (fn_order[-1] if fn_order else "call_0"))
+                if cid not in fn_calls:
+                    fn_order.append(cid)
+                    fn_calls[cid] = {"id": cid, "type": "function", "function": {"name": "", "arguments": ""}}
+                if isinstance(evt.get("delta"), str):
+                    fn_calls[cid]["function"]["arguments"] += evt["delta"]
             elif etype == "response.completed" and isinstance(evt.get("response"), dict):
                 completed_resp = evt["response"]
+
     if completed_resp is not None:
         return responses_to_normalized_chat(completed_resp)
+
+    tool_calls = [fn_calls[cid] for cid in fn_order]
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(text_parts) if text_parts else (None if tool_calls else ""),
+    }
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     return {
         "id": f"resp_{uuid4().hex[:10]}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": default_model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text_parts)}, "finish_reason": "stop"}],
+        "choices": [
+            {
+                "index": 0,
+                "message": message,
+                "finish_reason": "tool_calls" if tool_calls else "stop",
+            }
+        ],
     }
 
 

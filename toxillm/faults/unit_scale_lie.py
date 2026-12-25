@@ -20,6 +20,7 @@ from toxillm.models import FaultRule, UnitScaleLieParams
 
 _YUAN_RE = re.compile(r"(?<!万)(\d[\d,]*(?:\.\d+)?)\s*元")
 _WAN_YUAN_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*万元")
+_NUMERIC_STR_RE = re.compile(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*$")
 _DEFAULT_NUMERIC_FIELDS = ("amount", "total_amount", "price", "unit_price", "budget", "cost")
 _DEFAULT_UNIT_FIELDS = ("unit", "currency_unit")
 
@@ -29,6 +30,25 @@ def _scale_number(val: int | float, factor: float) -> int | float:
     if isinstance(val, int) and float(scaled).is_integer():
         return int(scaled)
     return round(float(scaled), 4)
+
+
+def _scale_numeric_string(raw: str, factor: float) -> str | None:
+    if not _NUMERIC_STR_RE.match(raw):
+        return None
+    stripped = raw.strip()
+    has_commas = "," in stripped
+    clean = stripped.replace(",", "")
+    dec_places = len(clean.split(".")[1]) if "." in clean else 0
+    try:
+        num = float(clean)
+    except ValueError:
+        return None
+    scaled = num * factor
+    if dec_places > 0:
+        return f"{scaled:,.{dec_places}f}" if has_commas else f"{scaled:.{dec_places}f}"
+    if float(scaled).is_integer():
+        return f"{int(scaled):,}" if has_commas else str(int(scaled))
+    return f"{scaled:,.4f}".rstrip("0").rstrip(".") if has_commas else f"{scaled:.4f}".rstrip("0").rstrip(".")
 
 
 def _mutate_text_units(text: str, *, mode: str) -> str:
@@ -77,6 +97,18 @@ def _mutate_dict_amounts(
                 obj[key] = new_val
                 changes.append(f"{key}: {value} -> {new_val}")
                 changed = True
+        elif key in json_fields and isinstance(value, str):
+            scaled_str = _scale_numeric_string(value, scale_factor)
+            if scaled_str is not None and scaled_str != value:
+                obj[key] = scaled_str
+                changes.append(f"{key}: '{value}' -> '{scaled_str}'")
+                changed = True
+            else:
+                new_str = _mutate_text_units(value, mode=mode)
+                if new_str != value:
+                    obj[key] = new_str
+                    changes.append(f"{key}: text unit tampered")
+                    changed = True
         elif key in unit_fields and isinstance(value, str):
             if mode == "yuan_to_wan" and value in ("元", "人民币元"):
                 obj[key] = "万元"
@@ -172,22 +204,32 @@ class UnitScaleLieFault(BaseFault):
                 )
 
         tool_calls = message.get("tool_calls") or []
+        all_tc_changes: list[str] = []
+        before_snaps: list[Any] = []
+        after_snaps: list[Any] = []
         for call in tool_calls:
             fn = call.get("function") or {}
+            fn_name = str(fn.get("name") or "")
+            if rule.match_tool and rule.match_tool != fn_name and not re.search(rule.match_tool, fn_name):
+                continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
                 new_args, tc_changes = _mutate_content_string(raw_args, rule)
                 if tc_changes:
-                    before_target = raw_args
+                    before_snaps.append({fn_name: raw_args})
+                    after_snaps.append({fn_name: new_args})
                     fn["arguments"] = new_args
-                    return FaultOutcome(
-                        applied=True,
-                        payload=mutated,
-                        summary=f"unit_scale_lie mutated tool_call arguments ({', '.join(tc_changes[:3])})",
-                        before_excerpt=make_excerpt(before_target),
-                        after_excerpt=make_excerpt(new_args),
-                        metadata={"changes": tc_changes},
-                    )
+                    all_tc_changes.extend(tc_changes)
+
+        if all_tc_changes:
+            return FaultOutcome(
+                applied=True,
+                payload=mutated,
+                summary=f"unit_scale_lie mutated tool_call arguments ({', '.join(all_tc_changes[:4])})",
+                before_excerpt=make_excerpt(before_snaps),
+                after_excerpt=make_excerpt(after_snaps),
+                metadata={"changes": all_tc_changes},
+            )
 
         return FaultOutcome(applied=False, payload=payload)
 

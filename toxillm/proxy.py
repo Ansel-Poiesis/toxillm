@@ -93,6 +93,37 @@ def _build_forward_headers(
     return headers
 
 
+def _format_protocol_error_payload(protocol: str, status_code: int, payload: Any) -> dict[str, Any]:
+    """Ensure injected HTTP error bodies conform to OpenAI or Anthropic error envelopes."""
+    if protocol == "anthropic":
+        inner = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+        msg = str(inner.get("message") or f"Simulated upstream HTTP {status_code} failure (ToxiLLM)")
+        etype = "rate_limit_error" if status_code == 429 else ("overloaded_error" if status_code == 529 else "api_error")
+        return {"type": "error", "error": {"type": etype, "message": msg}}
+    if isinstance(payload, dict):
+        return payload
+    return {"error": {"message": str(payload), "type": "server_error", "code": str(status_code)}}
+
+
+def _has_potential_late_tool_semantic_rules(engine: ChaosEngine) -> bool:
+    """Return True if any enabled streaming-semantic rule uses ``match_tool`` (may fire only after upstream returns tool_calls)."""
+    for rule in engine.scenario.rules:
+        if not rule.enabled or not rule.match_tool or rule.probability <= 0.0:
+            continue
+        if rule.target_stage in ("llm_response", "llm_stream"):
+            if engine.registry.get_class(rule.fault_type).metadata.supports_streaming_semantics:
+                return True
+    return False
+
+
+async def _parse_json_object(request: Request) -> dict[str, Any] | None:
+    try:
+        parsed = await request.json()
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _check_control_auth(request: Request, control_token: str | None) -> None:
     if not control_token:
         return
@@ -409,20 +440,25 @@ def create_app(
 
     async def _handle_llm_request(request: Request, protocol: str) -> Response:
         request_id = f"req_{uuid4().hex[:12]}"
-        body: dict[str, Any] = await request.json()
+        body = await _parse_json_object(request)
+        if body is None:
+            return JSONResponse(
+                status_code=400,
+                content=_format_protocol_error_payload(protocol, 400, {"error": {"message": "Request body must be a valid JSON object"}}),
+            )
         req_headers = {k.lower(): v for k, v in request.headers.items()}
         is_stream = bool(body.get("stream", False))
         model = str(body.get("model") or "")
         prompt_text = extract_prompt_text(body, protocol=protocol)
         tool_names = extract_tool_names(body, protocol=protocol)
-        primary_tool = tool_names[0] if tool_names else ""
         channel = _channel_for(protocol, is_stream)
 
         ctx = MatchContext(
             stage="llm_stream" if is_stream else "llm_response",
             model=model,
             headers=req_headers,
-            tool_name=primary_tool,
+            tool_name=tool_names[0] if tool_names else "",
+            tool_names=tuple(tool_names),
             prompt_text=prompt_text,
             include_semantic_response_rules=is_stream,
         )
@@ -465,7 +501,7 @@ def create_app(
                 }
                 return JSONResponse(
                     status_code=outcome.http_status,
-                    content=outcome.payload,
+                    content=_format_protocol_error_payload(protocol, outcome.http_status, outcome.payload),
                     headers=resp_headers,
                 )
 
@@ -479,11 +515,13 @@ def create_app(
 
         # Step 2A: Streaming SSE path
         if is_stream:
-            # Fast true-streaming pass-through when forwarding live upstream with NO semantic rewrite & NO VCR record
+            # Fast true-streaming pass-through when forwarding live upstream with NO semantic rewrite,
+            # NO potential late tool_calls semantic rules, and NO trace recorder active
             if (
                 app.state.upstream_mode == "forward"
                 and app.state.upstream_url
                 and not semantic_rules
+                and not _has_potential_late_tool_semantic_rules(chaos_engine)
                 and app.state.tracer is None
             ):
                 truncate_after: int | None = None
@@ -599,15 +637,17 @@ def create_app(
             normalized_chat: dict[str, Any] | None = None
 
             # Reassemble & check if semantic faults (or returned tool_calls rules) apply
-            if semantic_rules or app.state.tracer is not None or not primary_tool:
+            has_late_tool_rules = _has_potential_late_tool_semantic_rules(chaos_engine)
+            if semantic_rules or app.state.tracer is not None or has_late_tool_rules:
                 normalized_chat = _sse_to_normalized(protocol, sse_chunks, model=model)
                 returned_tools = _extract_returned_tools(normalized_chat)
-                if returned_tools and not primary_tool:
+                if returned_tools:
                     extra_ctx = MatchContext(
                         stage="llm_stream",
                         model=model,
                         headers=req_headers,
                         tool_name=returned_tools[0],
+                        tool_names=tuple(returned_tools),
                         prompt_text=prompt_text,
                         include_semantic_response_rules=True,
                     )
@@ -712,12 +752,13 @@ def create_app(
 
         normalized = _to_normalized(protocol, raw_payload)
         returned_tools = _extract_returned_tools(normalized)
-        if returned_tools and not primary_tool:
+        if returned_tools:
             extra_ctx = MatchContext(
                 stage="llm_response",
                 model=model,
                 headers=req_headers,
                 tool_name=returned_tools[0],
+                tool_names=tuple(returned_tools),
                 prompt_text=prompt_text,
             )
             seen_ids = {r.id for r in matched_rules}
@@ -790,7 +831,12 @@ def create_app(
     @app.post("/mcp")
     async def mcp_streamable_http(request: Request) -> Response:
         req_headers = {k.lower(): v for k, v in request.headers.items()}
-        rpc_req: dict[str, Any] = await request.json()
+        rpc_req = await _parse_json_object(request)
+        if rpc_req is None:
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: invalid JSON object"}},
+            )
         mutated_req, req_events, ctx_meta = app.state.mcp_proxy.apply_request_faults(
             rpc_req,
             headers=req_headers,

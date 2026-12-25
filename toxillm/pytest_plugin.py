@@ -42,6 +42,13 @@ except ImportError:  # pragma: no cover - optional dependency
 
 if pytest is not None:  # pragma: no cover - activated when pytest is installed
 
+    def pytest_configure(config: Any) -> None:
+        config.addinivalue_line(
+            "markers",
+            "toxillm(scenario=None, upstream_url=None, cassette_path=None, upstream_mode=None): "
+            "configure the ToxiLLM chaos proxy fixture for this test.",
+        )
+
     def pytest_addoption(parser: Any) -> None:
         group = parser.getgroup("toxillm")
         group.addoption("--toxillm-scenario", action="store", default=None, help="YAML chaos scenario path")
