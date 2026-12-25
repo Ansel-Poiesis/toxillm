@@ -14,6 +14,7 @@ from toxillm.models import (
     TargetSummary,
 )
 from toxillm.proxy import create_app
+from toxillm.reporter import diff_reports
 from toxillm.scenario import ChaosEngine, MatchContext, load_scenario, validate_scenario
 from toxillm.sdk import GuardrailSuite, ToxiServer, toxi_session
 from toxillm.trace_recorder import ChaosTraceRecorder, ToxiTraceRecorder
@@ -43,6 +44,7 @@ __all__ = [
     "compute_request_fingerprint",
     "create_app",
     "default_registry",
+    "diff_reports",
     "load_scenario",
     "toxi_session",
     "validate_scenario",

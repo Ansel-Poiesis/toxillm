@@ -14,9 +14,16 @@ from toxillm.cassette import VCRCassette
 from toxillm.faults import default_registry
 from toxillm.invariants_compiler import compile_invariants_to_scenario, save_scenario_yaml
 from toxillm.mcp_server import serve_stdio
-from toxillm.models import ChaosScenario, UpstreamMode
+from toxillm.models import ChaosScenario, ResilienceReport, UpstreamMode
 from toxillm.proxy import create_app
-from toxillm.reporter import render_console_report, save_html_report, save_json_report, save_junit_xml
+from toxillm.reporter import (
+    diff_reports,
+    render_console_report,
+    render_diff_report,
+    save_html_report,
+    save_json_report,
+    save_junit_xml,
+)
 from toxillm.scenario import load_scenario
 from toxillm.stdio_mitm import run_stdio_mcp_wrapper
 
@@ -491,6 +498,56 @@ def sql_drill(
         gate_key = _resolve_gate_target(report.targets, None)
         if gate_key is None or report.targets[gate_key].resilience_score < min_score:
             raise typer.Exit(code=2)
+
+
+@app.command("validate")
+def validate_cmd(
+    scenario: Path = typer.Argument(..., exists=True, help="待静态强校验的 YAML 混沌剧本路径"),
+) -> None:
+    """静态校验 YAML 混沌剧本（检查故障类型与 Pydantic 强类型参数，非法返回退出码 1）。"""
+    try:
+        loaded = load_scenario(scenario)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[bold red]剧本校验失败：[/bold red]{exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"剧本校验通过：{loaded.name}（Seed={loaded.seed}）", show_lines=True, expand=True)
+    table.add_column("Rule ID", style="bold cyan", ratio=3, overflow="fold")
+    table.add_column("Fault Type", style="magenta", ratio=2)
+    table.add_column("Stage", style="green", ratio=2)
+    table.add_column("Prob", justify="right", ratio=1)
+    table.add_column("Enabled", justify="center", ratio=1)
+    for r in loaded.rules:
+        table.add_row(r.id, r.fault_type, r.target_stage, f"{r.probability:.2f}", "ON" if r.enabled else "OFF")
+    console.print(table)
+
+
+@app.command("diff-reports")
+def diff_reports_cmd(
+    before_json: Path = typer.Argument(..., exists=True, help="基线 ResilienceReport JSON 路径"),
+    after_json: Path = typer.Argument(..., exists=True, help="新版 ResilienceReport JSON 路径"),
+    target: Optional[str] = typer.Option(None, "--target", help="仅比较指定目标名称或子串"),
+    fail_on_regression: bool = typer.Option(
+        False,
+        "--fail-on-regression",
+        help="若检测到任何已通过用例退化为失败，返回退出码 2",
+    ),
+) -> None:
+    """对比两份韧性审计报告 JSON，识别护栏修复项与退化回归项。"""
+    import json as _json
+
+    b_rep = ResilienceReport.model_validate(_json.loads(before_json.read_text(encoding="utf-8")))
+    a_rep = ResilienceReport.model_validate(_json.loads(after_json.read_text(encoding="utf-8")))
+    diff = diff_reports(b_rep, a_rep, target_name=target)
+    render_diff_report(diff, console=console)
+
+    regressions = diff["regressions"]  # type: ignore[index]
+    fixes = diff["fixes"]  # type: ignore[index]
+    console.print(
+        f"\n汇总：修复 [bold green]{len(fixes)}[/bold green] 项，退化回归 [bold red]{len(regressions)}[/bold red] 项。"
+    )
+    if fail_on_regression and regressions:
+        raise typer.Exit(code=2)
 
 
 @app.command("mcp")

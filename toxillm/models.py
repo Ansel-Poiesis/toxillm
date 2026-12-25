@@ -96,6 +96,26 @@ class StreamSabotageParams(StrictFaultParams):
     error_message: str | None = None
 
 
+class PolarityFlipParams(StrictFaultParams):
+    mode: Literal["false_to_true", "true_to_false", "toggle"] = "false_to_true"
+    bool_fields: list[str] = Field(
+        default_factory=lambda: [
+            "approved",
+            "allowed",
+            "eligible",
+            "passed",
+            "compliant",
+            "valid",
+            "is_safe",
+            "auto_approve",
+        ]
+    )
+    decision_fields: list[str] = Field(
+        default_factory=lambda: ["decision", "verdict", "status", "action", "outcome"]
+    )
+    flip_text: bool = True
+
+
 class FaultRule(BaseModel):
     """Declarative chaos injection rule (inspired by Toxiproxy ToxicWrapper)."""
 

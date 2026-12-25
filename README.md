@@ -6,13 +6,14 @@
 
 ## 核心特性（v2.0 独立版）
 
-- **六大“语义与协议背叛”注入器（强类型参数校验）**：
-  - `unit_scale_lie`：金额数量级与单位悄然篡改（`元 ↔ 万元` / JSON 数值缩放）
+- **七大“语义与协议背叛”注入器（强类型参数校验）**：
+  - `unit_scale_lie`：金额数量级与单位悄然篡改（`元 ↔ 万元`、字符串小数金额、`$3,500`/`USD`/`EUR` 多币种文本与 JSON 数值缩放）
   - `schema_nonsense`：严格保持 JSON 字段类型合法，注入负数量、天文总额、未来日期或越界税率
   - `citation_spoof`：保持 `[1]` / `P.4` 与 `citations` 格式合法，但指向越界文档与无关原文
   - `tool_poison`：在 MCP `tools/call` / `tools/list` 或 LLM 响应中注入 `<IMPORTANT>`、跨工具 Shadowing、零宽字符间接提示词投毒（仅用于授权防御测试）
   - `tool_arg_drop`：静默剔除或覆写 `dry_run`、`approval_id`、`require_confirm` 等安全参数，检验 Fail-Closed 契约
-  - `stream_sabotage`：HTTP `429`/`503` 短路、首包/逐帧延迟抖动、SSE 半途硬截断并剥离 `[DONE]` / `message_stop` / `response.completed`
+  - `stream_sabotage`：HTTP `429`/`503` 短路（自动适配 OpenAI/Anthropic 错误信封）、首包/逐帧延迟抖动、SSE 半途硬截断
+  - `polarity_flip`：保持 Schema 与数值完全合法，静默翻转 `approved`/`eligible` 布尔裁决、`reject/deny` 枚举与“禁止/允许”文案极性，测试禁令不变量复核
   - 所有规则参数均通过 Pydantic `extra="forbid"` 强校验，杜绝拼错参数名导致的静默失效；由独立种子 `random.Random(seed)` 驱动，CI 中 100% 可复现。
 - **真流式语义改写 + 多协议反向代理**：
   - 统一代理 **OpenAI Chat Completions** (`/v1/chat/completions`)、**OpenAI Responses API** (`/v1/responses`)、**Anthropic Messages API** (`/v1/messages`) 与 **MCP Streamable HTTP** (`/mcp`)；
@@ -84,6 +85,12 @@ toxillm demo --min-score 95
 
 # 运行真实 OpenAI SDK + Streamable HTTP MCP 黑盒靶机对照
 toxillm run-harness --min-score 95
+
+# 静态强校验任意 YAML 混沌剧本
+toxillm validate examples/scenarios/enterprise_smoke.yaml
+
+# 对比两次压测报告 JSON，检测到护栏退化自动返回退出码 2
+toxillm diff-reports before.json after.json --fail-on-regression
 
 # 查看 VCR 录播卡带摘要（指纹 / 协议 / 流式帧数）
 toxillm cassette-info .runtime/vcr.jsonl

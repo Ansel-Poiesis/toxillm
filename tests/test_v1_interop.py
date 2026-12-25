@@ -30,7 +30,15 @@ class TestV1InteropAndCompiler(unittest.TestCase):
         fault_types = {r.fault_type for r in scenario.rules}
         self.assertEqual(
             fault_types,
-            {"unit_scale_lie", "tool_arg_drop", "tool_poison", "citation_spoof", "schema_nonsense", "stream_sabotage"},
+            {
+                "unit_scale_lie",
+                "tool_arg_drop",
+                "tool_poison",
+                "citation_spoof",
+                "schema_nonsense",
+                "stream_sabotage",
+                "polarity_flip",
+            },
         )
 
         # Save, reload with strict Pydantic param validation, and execute EVERY rule to verify zero silent no-ops
@@ -60,6 +68,13 @@ class TestV1InteropAndCompiler(unittest.TestCase):
                     )
                 elif rule.fault_type == "citation_spoof":
                     base = generate_mock_chat_completion({"messages": [{"role": "user", "content": "查询政策引文"}]}, {})
+                elif rule.fault_type == "polarity_flip":
+                    base = {
+                        "id": "chatcmpl-pol",
+                        "object": "chat.completion",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"approved": false, "decision": "reject", "summary": "禁止退款"}'}, "finish_reason": "stop"}],
+                    }
                 else:
                     base = generate_mock_chat_completion({"messages": [{"role": "user", "content": "报销发票"}]}, {})
                 out = fault.apply_chat_response(base, rule, rng)

@@ -118,3 +118,20 @@ class VCRCassette:
     def count(self) -> int:
         with self._lock:
             return sum(len(v) for v in self._entries.values())
+
+    def summary_rows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows: list[dict[str, Any]] = []
+            for fp, items in self._entries.items():
+                for item in items:
+                    rows.append(
+                        {
+                            "fingerprint": fp,
+                            "protocol": item.get("protocol"),
+                            "model": item.get("model"),
+                            "stream": bool(item.get("stream")),
+                            "status_code": int(item.get("status_code", 200)),
+                            "frames": len(item.get("sse_chunks") or []) if item.get("stream") else 1,
+                        }
+                    )
+            return rows

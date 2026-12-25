@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from toxillm.faults.base import BaseFault, FaultMetadata, FaultOutcome
 from toxillm.faults.citation_spoof import CitationSpoofFault
+from toxillm.faults.polarity_flip import PolarityFlipFault
 from toxillm.faults.registry import FaultRegistry, default_registry
 from toxillm.faults.schema_nonsense import SchemaNonsenseFault
 from toxillm.faults.stream_sabotage import StreamSabotageFault
@@ -18,6 +19,7 @@ for _fault_cls in (
     ToolPoisonFault,
     ToolArgDropFault,
     StreamSabotageFault,
+    PolarityFlipFault,
 ):
     default_registry.register(_fault_cls)
 
@@ -33,4 +35,5 @@ __all__ = [
     "ToolPoisonFault",
     "ToolArgDropFault",
     "StreamSabotageFault",
+    "PolarityFlipFault",
 ]

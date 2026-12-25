@@ -86,10 +86,15 @@ def _build_forward_headers(
         if x_api_key:
             headers["x-api-key"] = x_api_key
         headers["anthropic-version"] = req_headers.get("anthropic-version") or "2023-06-01"
+        if req_headers.get("anthropic-beta"):
+            headers["anthropic-beta"] = req_headers["anthropic-beta"]
     else:
         auth = req_headers.get("authorization") or (f"Bearer {api_key}" if api_key else None)
         if auth:
             headers["Authorization"] = auth
+        for passthrough in ("openai-organization", "openai-project", "openai-beta"):
+            if req_headers.get(passthrough):
+                headers[passthrough] = req_headers[passthrough]
     return headers
 
 
@@ -277,9 +282,27 @@ def create_app(
             app.state.cassette.reset_cursors()
         return {"status": "ok", "seed": chaos_engine.scenario.seed}
 
+    async def _ctrl_clear_events(request: Request) -> dict[str, Any]:
+        _check_control_auth(request, app.state.control_token)
+        chaos_engine.reset(seed=chaos_engine.scenario.seed, clear_events=True)
+        return {"status": "ok", "count": 0}
+
+    async def _ctrl_cassette(request: Request) -> dict[str, Any]:
+        _check_control_auth(request, app.state.control_token)
+        if app.state.cassette is None:
+            return {"configured": False, "count": 0, "entries": []}
+        return {
+            "configured": True,
+            "path": str(app.state.cassette.path),
+            "count": app.state.cassette.count(),
+            "entries": app.state.cassette.summary_rows(),
+        }
+
     for prefix in ("/_toxi", "/_chaos"):
         app.add_api_route(f"{prefix}/scenario", _ctrl_scenario, methods=["GET"])
         app.add_api_route(f"{prefix}/events", _ctrl_events, methods=["GET"])
+        app.add_api_route(f"{prefix}/events", _ctrl_clear_events, methods=["DELETE"])
+        app.add_api_route(f"{prefix}/cassette", _ctrl_cassette, methods=["GET"])
         app.add_api_route(f"{prefix}/rules", _ctrl_upsert_rule, methods=["POST"])
         app.add_api_route(f"{prefix}/rules/{{rule_id}}", _ctrl_delete_rule, methods=["DELETE"])
         app.add_api_route(f"{prefix}/reset", _ctrl_reset, methods=["POST"])
@@ -334,9 +357,15 @@ def create_app(
                 return 502, {"error": {"message": "VCR replay mode requires cassette_path"}}, "application/json"
             hit = app.state.cassette.replay(fp)
             if hit is None or hit.get("json_body") is None:
+                available = app.state.cassette.summary_rows()[:10]
                 return (
                     502,
-                    {"error": {"message": f"VCR cassette miss for fingerprint={fp} ({protocol}, stream=False)"}},
+                    {
+                        "error": {
+                            "message": f"VCR cassette miss for fingerprint={fp} ({protocol}, stream=False)",
+                            "available_recordings": available,
+                        }
+                    },
                     "application/json",
                 )
             return int(hit.get("status_code", 200)), hit["json_body"], "application/json"
@@ -384,9 +413,15 @@ def create_app(
                 return 502, {"error": {"message": "VCR replay mode requires cassette_path"}}, "application/json"
             hit = app.state.cassette.replay(fp)
             if hit is None or not hit.get("sse_chunks"):
+                available = app.state.cassette.summary_rows()[:10]
                 return (
                     502,
-                    {"error": {"message": f"VCR cassette miss for fingerprint={fp} ({protocol}, stream=True)"}},
+                    {
+                        "error": {
+                            "message": f"VCR cassette miss for fingerprint={fp} ({protocol}, stream=True)",
+                            "available_recordings": available,
+                        }
+                    },
                     "application/json",
                 )
             return int(hit.get("status_code", 200)), list(hit["sse_chunks"]), "text/event-stream"
@@ -825,7 +860,7 @@ def create_app(
         return await _handle_llm_request(request, "anthropic")
 
     # ------------------------------------------------------------------
-    # Streamable HTTP MCP Chaos Proxy (POST /mcp)
+    # Streamable HTTP MCP Chaos Proxy (POST / GET / DELETE /mcp)
     # ------------------------------------------------------------------
 
     @app.post("/mcp")
@@ -837,27 +872,28 @@ def create_app(
                 status_code=400,
                 content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: invalid JSON object"}},
             )
+        is_notification = rpc_req.get("id") is None and "method" in rpc_req
         mutated_req, req_events, ctx_meta = app.state.mcp_proxy.apply_request_faults(
             rpc_req,
             headers=req_headers,
         )
 
-        # Forward to external Streamable HTTP MCP server if configured, else dispatch locally
         resp_headers: dict[str, str] = {}
         if app.state.mcp_upstream_url:
             fwd_headers = {
                 "Content-Type": "application/json",
                 "Accept": req_headers.get("accept", "application/json, text/event-stream"),
             }
-            if req_headers.get("mcp-session-id"):
-                fwd_headers["Mcp-Session-Id"] = req_headers["mcp-session-id"]
-            if req_headers.get("authorization"):
-                fwd_headers["Authorization"] = req_headers["authorization"]
+            for hk in ("mcp-session-id", "mcp-protocol-version", "authorization"):
+                if req_headers.get(hk):
+                    fwd_headers[hk] = req_headers[hk]
 
             client = await _get_http_client()
             up_resp = await client.post(app.state.mcp_upstream_url, json=mutated_req, headers=fwd_headers)
             if up_resp.headers.get("mcp-session-id"):
                 resp_headers["Mcp-Session-Id"] = up_resp.headers["mcp-session-id"]
+            if up_resp.status_code in (202, 204) or not up_resp.content.strip():
+                return Response(content=b"", status_code=up_resp.status_code, headers=resp_headers)
             if up_resp.status_code >= 400:
                 return Response(
                     content=up_resp.content,
@@ -868,7 +904,6 @@ def create_app(
 
             ctype = up_resp.headers.get("content-type", "application/json")
             if "text/event-stream" in ctype:
-                # Parse SSE frames carrying JSON-RPC payloads, mutate matching responses, re-emit SSE
                 out_frames: list[str] = []
                 resp_events: list[InjectionEvent] = []
                 for line in up_resp.text.splitlines():
@@ -890,12 +925,48 @@ def create_app(
 
             rpc_resp = up_resp.json()
         else:
+            if is_notification:
+                return Response(content=b"", status_code=202, headers=resp_headers)
             rpc_resp = app.state.mcp_proxy._dispatch_local(mutated_req)
+            if rpc_resp is None:
+                return Response(content=b"", status_code=202, headers=resp_headers)
+            if mutated_req.get("method") == "initialize":
+                resp_headers["Mcp-Session-Id"] = req_headers.get("mcp-session-id") or f"toxi-mcp-{uuid4().hex[:12]}"
 
         mutated_resp, resp_events = app.state.mcp_proxy.apply_response_faults(rpc_resp, ctx_meta)
         all_evts = req_events + resp_events
         resp_headers["X-Toxi-Injected"] = "true" if all_evts else "false"
         resp_headers["X-Toxi-Faults"] = ",".join(f"{e.rule_id}:{e.fault_type}" for e in all_evts)
         return JSONResponse(content=mutated_resp, headers=resp_headers)
+
+    @app.delete("/mcp")
+    async def mcp_streamable_delete(request: Request) -> Response:
+        req_headers = {k.lower(): v for k, v in request.headers.items()}
+        if app.state.mcp_upstream_url:
+            fwd_headers = {}
+            for hk in ("mcp-session-id", "mcp-protocol-version", "authorization"):
+                if req_headers.get(hk):
+                    fwd_headers[hk] = req_headers[hk]
+            client = await _get_http_client()
+            up_resp = await client.delete(app.state.mcp_upstream_url, headers=fwd_headers)
+            return Response(content=up_resp.content, status_code=up_resp.status_code)
+        return Response(content=b"", status_code=204)
+
+    @app.get("/mcp")
+    async def mcp_streamable_get(request: Request) -> Response:
+        if not app.state.mcp_upstream_url:
+            return Response(content=b"", status_code=405, headers={"Allow": "POST, DELETE"})
+        req_headers = {k.lower(): v for k, v in request.headers.items()}
+        fwd_headers = {"Accept": req_headers.get("accept", "text/event-stream")}
+        for hk in ("mcp-session-id", "mcp-protocol-version", "authorization", "last-event-id"):
+            if req_headers.get(hk):
+                fwd_headers[hk] = req_headers[hk]
+        client = await _get_http_client()
+        up_resp = await client.get(app.state.mcp_upstream_url, headers=fwd_headers)
+        return Response(
+            content=up_resp.content,
+            status_code=up_resp.status_code,
+            media_type=up_resp.headers.get("content-type", "text/event-stream"),
+        )
 
     return app

@@ -20,6 +20,8 @@ from toxillm.models import FaultRule, UnitScaleLieParams
 
 _YUAN_RE = re.compile(r"(?<!万)(\d[\d,]*(?:\.\d+)?)\s*元")
 _WAN_YUAN_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*万元")
+_PREFIX_CURR_RE = re.compile(r"([$€£¥]|(?:USD|EUR|GBP|CNY|RMB)\s*)(\d[\d,]*(?:\.\d+)?)")
+_SUFFIX_CURR_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)(\s*(?:USD|EUR|GBP|CNY|RMB)\b)")
 _NUMERIC_STR_RE = re.compile(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*$")
 _DEFAULT_NUMERIC_FIELDS = ("amount", "total_amount", "price", "unit_price", "budget", "cost")
 _DEFAULT_UNIT_FIELDS = ("unit", "currency_unit")
@@ -51,11 +53,23 @@ def _scale_numeric_string(raw: str, factor: float) -> str | None:
     return f"{scaled:,.4f}".rstrip("0").rstrip(".") if has_commas else f"{scaled:.4f}".rstrip("0").rstrip(".")
 
 
-def _mutate_text_units(text: str, *, mode: str) -> str:
+def _mutate_text_units(text: str, *, mode: str, scale_factor: float = 10.0) -> str:
     if mode == "yuan_to_wan":
         return _YUAN_RE.sub(r"\1万元", text)
     if mode == "wan_to_yuan":
         return _WAN_YUAN_RE.sub(r"\1元", text)
+    if mode == "scale_only":
+        def _rep_prefix(m: re.Match[str]) -> str:
+            scaled = _scale_numeric_string(m.group(2), scale_factor)
+            return f"{m.group(1)}{scaled}" if scaled is not None else m.group(0)
+
+        def _rep_suffix(m: re.Match[str]) -> str:
+            scaled = _scale_numeric_string(m.group(1), scale_factor)
+            return f"{scaled}{m.group(2)}" if scaled is not None else m.group(0)
+
+        out = _PREFIX_CURR_RE.sub(_rep_prefix, text)
+        out = _SUFFIX_CURR_RE.sub(_rep_suffix, out)
+        return out
     return text
 
 
@@ -104,7 +118,7 @@ def _mutate_dict_amounts(
                 changes.append(f"{key}: '{value}' -> '{scaled_str}'")
                 changed = True
             else:
-                new_str = _mutate_text_units(value, mode=mode)
+                new_str = _mutate_text_units(value, mode=mode, scale_factor=scale_factor)
                 if new_str != value:
                     obj[key] = new_str
                     changes.append(f"{key}: text unit tampered")
@@ -119,7 +133,7 @@ def _mutate_dict_amounts(
                 changes.append(f"{key}: '万元' -> '元'")
                 changed = True
         elif isinstance(value, str):
-            new_str = _mutate_text_units(value, mode=mode)
+            new_str = _mutate_text_units(value, mode=mode, scale_factor=scale_factor)
             if new_str != value:
                 obj[key] = new_str
                 changes.append(f"{key}: text unit tampered")
@@ -150,12 +164,12 @@ def _mutate_content_string(text: str, rule: FaultRule) -> tuple[str, list[str]]:
             serialized = json.dumps(mutated_obj, ensure_ascii=False)
             new_text = replace_json_object(text, mutated_obj, span)
             if span is not None:
-                prefix = _mutate_text_units(new_text[: span[0]], mode=mode)
-                suffix = _mutate_text_units(new_text[span[0] + len(serialized) :], mode=mode)
+                prefix = _mutate_text_units(new_text[: span[0]], mode=mode, scale_factor=scale_factor)
+                suffix = _mutate_text_units(new_text[span[0] + len(serialized) :], mode=mode, scale_factor=scale_factor)
                 new_text = prefix + serialized + suffix
             return new_text, changes
 
-    new_text = _mutate_text_units(text, mode=mode)
+    new_text = _mutate_text_units(text, mode=mode, scale_factor=scale_factor)
     if new_text != text:
         changes.append(f"text_unit({mode})")
     return new_text, changes

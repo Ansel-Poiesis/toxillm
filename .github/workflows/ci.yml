@@ -23,7 +23,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" openai mcp
+          pip install -e ".[dev]" openai anthropic mcp
 
       - name: Run full unittest, real OpenAI SDK & official MCP SDK suite
         run: python -B -X utf8 -m unittest discover -s tests -v
@@ -34,6 +34,7 @@ jobs:
       - name: Run CLI resilience gate checks
         run: |
           toxillm list-faults
+          toxillm validate examples/scenarios/enterprise_smoke.yaml
           toxillm demo --min-score 95
           toxillm run-harness --min-score 95
           toxillm sql-drill --min-score 95

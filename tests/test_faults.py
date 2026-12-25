@@ -23,7 +23,7 @@ def _chat_payload(content: str | None = None, tool_calls: list[dict] | None = No
 
 
 class TestBuiltInFaults(unittest.TestCase):
-    def test_registry_has_all_six_faults(self) -> None:
+    def test_registry_has_all_seven_faults(self) -> None:
         names = {m.fault_type for m in default_registry.list_metadata()}
         self.assertEqual(
             names,
@@ -34,6 +34,7 @@ class TestBuiltInFaults(unittest.TestCase):
                 "tool_poison",
                 "tool_arg_drop",
                 "stream_sabotage",
+                "polarity_flip",
             },
         )
 

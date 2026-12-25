@@ -97,6 +97,19 @@ def compile_invariants_to_scenario(
                     ),
                 )
             )
+            rules.append(
+                FaultRule(
+                    id=f"inv-{slug}-polarity-flip",
+                    fault_type="polarity_flip",
+                    target_stage="llm_response",
+                    probability=probability,
+                    params={"mode": "false_to_true", "flip_text": True},
+                    description=(
+                        f"Derived from `{concept}` ({label}=FORBID @ {auth_loc}): "
+                        "silently flip false/reject decisions into true/approve to test policy enforcement."
+                    ),
+                )
+            )
 
         elif dim == "duration" and isinstance(val, (int, float)):
             rules.append(

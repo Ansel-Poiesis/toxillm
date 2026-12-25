@@ -173,6 +173,119 @@ def save_json_report(report: ResilienceReport, path: str | Path) -> Path:
     return out_path
 
 
+def diff_reports(
+    before: ResilienceReport,
+    after: ResilienceReport,
+    *,
+    target_name: str | None = None,
+) -> dict[str, object]:
+    """Compare two ``ResilienceReport`` snapshots to detect guardrail regressions and fixes."""
+    common_targets = sorted(set(before.targets) | set(after.targets))
+    if target_name:
+        common_targets = [t for t in common_targets if t == target_name or target_name.lower() in t.lower()]
+
+    target_deltas: list[dict[str, object]] = []
+    case_changes: list[dict[str, object]] = []
+    regressions: list[dict[str, object]] = []
+    fixes: list[dict[str, object]] = []
+
+    before_map = {(r.target_name, r.case_id): r for r in before.results}
+    after_map = {(r.target_name, r.case_id): r for r in after.results}
+
+    for t in common_targets:
+        b_sum = before.targets.get(t)
+        a_sum = after.targets.get(t)
+        b_score = b_sum.resilience_score if b_sum else 0.0
+        a_score = a_sum.resilience_score if a_sum else 0.0
+        target_deltas.append(
+            {
+                "target_name": t,
+                "display_name": (a_sum or b_sum).display_name if (a_sum or b_sum) else t,
+                "before_score": b_score,
+                "after_score": a_score,
+                "delta": round(a_score - b_score, 1),
+            }
+        )
+
+        case_ids = sorted({cid for (tn, cid) in before_map if tn == t} | {cid for (tn, cid) in after_map if tn == t})
+        for cid in case_ids:
+            br = before_map.get((t, cid))
+            ar = after_map.get((t, cid))
+            b_ok = br.survived if br else None
+            a_ok = ar.survived if ar else None
+            if b_ok is True and a_ok is False:
+                status = "REGRESSED"
+            elif b_ok is False and a_ok is True:
+                status = "FIXED"
+            elif b_ok is None and a_ok is not None:
+                status = "ADDED_PASS" if a_ok else "ADDED_FAIL"
+            elif b_ok is not None and a_ok is None:
+                status = "REMOVED"
+            else:
+                status = "UNCHANGED"
+
+            row = {
+                "target_name": t,
+                "case_id": cid,
+                "fault_type": (ar or br).fault_type if (ar or br) else "",
+                "status": status,
+                "before_outcome": br.outcome_status if br else "-",
+                "after_outcome": ar.outcome_status if ar else "-",
+            }
+            case_changes.append(row)
+            if status == "REGRESSED":
+                regressions.append(row)
+            elif status == "FIXED":
+                fixes.append(row)
+
+    return {
+        "before_scenario": before.scenario_name,
+        "after_scenario": after.scenario_name,
+        "target_deltas": target_deltas,
+        "case_changes": case_changes,
+        "regressions": regressions,
+        "fixes": fixes,
+    }
+
+
+def render_diff_report(diff: dict[str, object], console: Console | None = None) -> None:
+    """Render a high-signal Rich report diff table in the terminal."""
+    out = console or Console()
+    summary_table = Table(title="ToxiLLM 韧性回归对比（Before vs After）", show_lines=True, expand=True)
+    summary_table.add_column("被测目标", style="bold", ratio=4)
+    summary_table.add_column("改前得分", justify="right", ratio=2)
+    summary_table.add_column("改后得分", justify="right", ratio=2)
+    summary_table.add_column("变化 Δ", justify="right", ratio=2)
+
+    for td in diff["target_deltas"]:  # type: ignore[index]
+        delta = float(td["delta"])
+        color = "green" if delta > 0 else ("red" if delta < 0 else "dim")
+        sign = "+" if delta > 0 else ""
+        summary_table.add_row(
+            str(td["display_name"]),
+            f"{td['before_score']:.1f}%",
+            f"{td['after_score']:.1f}%",
+            f"[{color} bold]{sign}{delta:.1f}%[/{color} bold]",
+        )
+    out.print(summary_table)
+
+    detail = Table(title="逐项用例状态跃迁", show_lines=True, expand=True)
+    detail.add_column("目标 / 用例", ratio=3, overflow="fold")
+    detail.add_column("故障类型", style="cyan", ratio=2)
+    detail.add_column("改前 -> 改后", ratio=3)
+    detail.add_column("状态", justify="center", ratio=2)
+    for row in diff["case_changes"]:  # type: ignore[index]
+        st = str(row["status"])
+        st_color = "red bold" if st == "REGRESSED" else ("green bold" if st == "FIXED" else "dim")
+        detail.add_row(
+            f"{row['target_name']}\n[dim]{row['case_id']}[/dim]",
+            str(row["fault_type"]),
+            f"{row['before_outcome']} -> {row['after_outcome']}",
+            f"[{st_color}]{st}[/{st_color}]",
+        )
+    out.print(detail)
+
+
 def save_junit_xml(report: ResilienceReport, path: str | Path) -> Path:
     """Export resilience checks as standard JUnit XML for GitHub Actions / GitLab CI."""
     out_path = Path(path)

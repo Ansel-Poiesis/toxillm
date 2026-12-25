@@ -41,10 +41,28 @@ class MCPChaosProxy:
         """Register an in-process Python tool callable for zero-process MCP testing."""
         self._local_tools[name] = (description or (fn.__doc__ or "").strip(), fn)
 
-    def _dispatch_local(self, request: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch_local(self, request: dict[str, Any]) -> dict[str, Any] | None:
         req_id = request.get("id")
         method = request.get("method")
         params = request.get("params") or {}
+
+        # JSON-RPC notifications (no id) require no response envelope
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "toxillm-mcp", "version": "2.0.0"},
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
             tools = [

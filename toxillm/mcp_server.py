@@ -58,6 +58,7 @@ TOOLS: list[dict[str, Any]] = [
                         "tool_poison",
                         "tool_arg_drop",
                         "stream_sabotage",
+                        "polarity_flip",
                     ],
                 },
                 "sample_text": {"type": "string", "description": "Baseline LLM or MCP text content."},
