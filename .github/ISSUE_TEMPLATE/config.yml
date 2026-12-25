@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture & Streaming Engine Docs
+    url: https://github.com/Ansel-Poiesis/toxillm/blob/main/docs/ARCHITECTURE.md
+    about: Read how dual-mode SSE semantic rewriting and full-duplex stdio MITM work.
+  - name: Security Policy
+    url: https://github.com/Ansel-Poiesis/toxillm/blob/main/SECURITY.md
+    about: Responsible use guidelines and private vulnerability disclosure.

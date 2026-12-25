@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a protocol mismatch, streaming bug, MCP MITM issue, or CLI error.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - OpenAI Chat / Responses Proxy
+        - Anthropic Messages Proxy
+        - MCP Streamable HTTP (/mcp)
+        - MCP stdio MITM (mcp-wrap)
+        - Fault Injector / Stateful Scheduler
+        - VCR Cassette (record / replay)
+        - Live Observer UI (/_toxi/ui) or HTML Report
+        - CLI / SDK / pytest plugin
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Scenario YAML, SDK snippet, or CLI command that reproduces the issue (omit real API keys).
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. Python 3.12, Windows 11 / Ubuntu 24.04, toxillm 2.1.0, openai 1.x"
+    validations:
+      required: true

@@ -1,34 +1,34 @@
-# ToxiLLM v2.0 系统架构设计（Architecture）
+# ToxiLLM v2.1 系统架构设计（Architecture）
 
 ## 一、总体架构概览
 
-ToxiLLM 采用 **“强类型声明式剧本 + 多协议真流式代理 + 全双工异步 MCP 中间人 + VCR 离线卡带 + 开发者 SDK / pytest 夹具”** 的五层解耦架构：
+ToxiLLM 采用 **“强类型声明式剧本 + 有状态序列调度 + 多协议真流式代理 + 全双工异步 MCP 中间人 + `O(1)` VCR 离线卡带 + 零构建实时观察台”** 的分层解耦架构：
 
 ```mermaid
 flowchart LR
     subgraph AppSide["被测真实 AI 应用 / Agent / CI 测试"]
         OpenAISDK["openai.OpenAI SDK<br/>(Chat & Responses)"]
-        AnthropicSDK["Anthropic Messages 客户端"]
+        AnthropicSDK["Anthropic Messages SDK"]
         MCPClient["MCP Client<br/>(stdio / Streamable HTTP)"]
-        PytestSDK["ToxiServer / GuardrailSuite / pytest"]
+        PytestSDK["ToxiServer / GuardrailSuite / pytest11"]
     end
 
     subgraph ControlPlane["强类型编排与控制面"]
         YAML["YAML 剧本 + Pydantic extra=forbid"]
-        Engine["ChaosEngine<br/>(确定性 Seed RNG + 规则匹配)"]
-        Registry["FaultRegistry<br/>(6 类语义与协议注入器)"]
-        Ctrl["控制面 API (可选 Token 保护)<br/>/_toxi/* (+ /_chaos/* 兼容)"]
+        Engine["ChaosEngine<br/>(Seed RNG + 序列计数 + 有界环形缓冲)"]
+        Registry["FaultRegistry<br/>(7 类内置 + entry_points 插件)"]
+        Ctrl["控制面 API & 观察台<br/>/_toxi/* · /_toxi/ui (可选 Token 保护)"]
     end
 
     subgraph DataPlane["多协议混沌数据面"]
-        HTTPProxy["FastAPI 代理<br/>/v1/chat/completions · /v1/responses · /v1/messages"]
+        HTTPProxy["FastAPI 代理<br/>/v1/chat/completions /v1/responses /v1/messages"]
         StreamEngine["双模式流式引擎<br/>真异步零缓冲透传 / 流式语义重组回吐"]
-        MCPHttp["Streamable HTTP MCP<br/>POST /mcp (JSON & SSE)"]
+        MCPHttp["Streamable HTTP MCP 2025-03-26<br/>POST / GET / DELETE /mcp"]
         StdioMITM["全双工异步 stdio MITM<br/>独立 stderr 泵 + 通知原样透传"]
     end
 
     subgraph Upstream["上游与离线基线"]
-        VCR["VCRCassette 原子录播卡带<br/>(record / replay)"]
+        VCR["VCRCassette O(1) 追加录播卡带<br/>(record / replay / 断电自愈 / compact)"]
         MockUp["离线零 Key Mock 基线"]
         RealUp["真实 OpenAI / Anthropic / MCP Server"]
     end
@@ -36,7 +36,7 @@ flowchart LR
     subgraph Outputs["可观测与 CI 产出"]
         Tracer["ToxiTraceRecorder<br/>真实会话 JSONL 录制"]
         Audit["JSONL 注入事件流"]
-        Report["Rich CLI / JSON / JUnit XML / 单文件 HTML"]
+        Report["Rich CLI / JSON / JUnit XML / Diff 高亮 HTML"]
     end
 
     YAML --> Engine
@@ -73,18 +73,20 @@ flowchart LR
 
 | 模块路径 | 职责说明 |
 | --- | --- |
-| `toxillm/models.py` | 核心 Pydantic v2 模型及 6 个 `StrictFaultParams(extra="forbid")` 强类型参数模型，杜绝参数拼错静默失效。 |
-| `toxillm/scenario.py` | 剧本解析、强类型校验、支持流式自动匹配语义规则的 `MatchContext` 与确定性 `ChaosEngine`。 |
+| `toxillm/models.py` | 核心 Pydantic v2 模型、7 个 `StrictFaultParams(extra="forbid")` 强类型参数模型、有状态调度字段（`on_calls` / `after_calls` / `max_triggers`）与 `RulePatch`。 |
+| `toxillm/faults/registry.py` | 线程安全故障注册表、无状态实例热路径缓存（`get_instance`），以及 `importlib.metadata.entry_points(group="toxillm.faults")` 第三方插件自动发现与异常隔离。 |
+| `toxillm/scenario.py` | 剧本解析、强类型校验、有状态序列计数调度器，以及防长跑 OOM 的有界环形缓冲（`deque(maxlen=max_events)` + 单调总计数）。 |
 | `toxillm/protocols.py` | OpenAI Chat、OpenAI Responses、Anthropic Messages 三协议请求提取、响应归一化、SSE 流重组与重新分片编码，以及 `/v1` 防双拼规范化。 |
-| `toxillm/proxy.py` | FastAPI 多协议代理与 Streamable HTTP `/mcp` 代理；Lifespan `httpx.AsyncClient` 连接池复用；透明透传上游错误码；双模式流式引擎；`/_toxi/*` 控制面 Token 鉴权。 |
-| `toxillm/cassette.py` | 线程安全 `VCRCassette`，基于请求稳定 SHA-256 指纹支持 `record`/`replay`，采用同目录 `tmp + fsync + os.replace` 原子落盘。 |
+| `toxillm/proxy.py` | FastAPI 多协议代理与 Streamable HTTP `/mcp`（2025-03-26）代理；可配置 `--upstream-timeout` 连接池复用；透明透传上游错误码；双模式流式引擎；`/_toxi/*` 控制面与 `PATCH` 热开关。 |
+| `toxillm/ui.py` | 零构建、零 CDN 单页实时混沌观察台（`GET /_toxi/ui`），含 LCS 词级高亮 Diff、规则序列命中统计、一键热开关与浅/深双主题。 |
+| `toxillm/cassette.py` | 线程安全 `VCRCassette`：稳定 SHA-256 指纹、`O(1)` JSONL 追加写、异常中断尾部半行自愈与同目录 `tmp + fsync + os.replace` 原子 `compact()`。 |
 | `toxillm/trace_recorder.py` | 挂载于代理与 MCP 通道的真实会话轨迹录制器（输出 OpenAI 兼容 JSONL + `_toxi`/`_chaos` 元信息）。 |
-| `toxillm/mcp_chaos.py` | 方法级 MCP JSON-RPC 2.0 请求/响应混沌管道（`apply_request_faults` / `apply_response_faults`）。 |
+| `toxillm/mcp_chaos.py` | 方法级 MCP JSON-RPC 2.0 请求/响应混沌管道（`apply_request_faults` / `apply_response_faults`），原生处理 `initialize`、`ping`、`tools/list`、`tools/call` 与通知帧。 |
 | `toxillm/stdio_mitm.py` | 全双工异步 `stdio` MCP 子进程 MITM：独立 `stderr` 排空线程防 Windows 管道死锁，双向读写按 JSON-RPC `id` 关联响应并原样透传服务端通知流。 |
-| `toxillm/sdk.py` & `toxillm/pytest_plugin.py` | 本地随机端口 `ToxiServer` / `toxi_session`、`GuardrailSuite` 通用评测运行器及零硬依赖 `pytest11` 插件。 |
-| `toxillm/reporter.py` | Rich 终端对比表、JSON、JUnit XML（GitHub Actions 原生集成）与交互筛选单文件 HTML 报告。 |
+| `toxillm/sdk.py` & `toxillm/pytest_plugin.py` | 本地随机端口 `ToxiServer` / `toxi_session`、`GuardrailSuite`（支持满缓冲回绕安全归因）及零硬依赖 `pytest11` 插件（自动注册 `toxillm` marker 兼容 `--strict-markers`）。 |
+| `toxillm/reporter.py` | Rich 终端对比表、JSON、JUnit XML、`diff_reports` 退化对比与单文件离线词级 Diff 高亮双主题 HTML 报告。 |
 | `toxillm/invariants_compiler.py` | `invariants.v1.json` 契约编译器，产出 100% 通过强类型参数校验的靶向剧本。 |
-| `chaos_llm/` | 极薄向后兼容转发层，保证既有引用与四件套互连零断链。 |
+| `chaos_llm/` | 极薄向后兼容转发层，保证既有引用零断链。 |
 
 ---
 
@@ -92,8 +94,8 @@ flowchart LR
 
 真实生产中绝大多数 LLM 应用与 Agent 框架默认开启 `stream=True`。ToxiLLM 在流式路径上采取自动分流策略：
 
-1. **纯传输流式模式（无语义重写规则 + `forward` 模式）**：直接异步 `async for` 逐帧透传上游 SSE，零全量缓冲；若命中 `stream_sabotage`，按 `delay_ms` / `chunk_delay_ms` 实时注入抖动并在到达第 `truncate_after_chunks` 帧时立刻硬截断连接。
-2. **语义流式改写模式（命中任意语义背叛规则或 VCR 录播）**：收集上游（或卡带/Mock）SSE 事件流 → 通过 `protocols.py` 无损重组为标准结构化消息（含文本与流式 `tool_calls` 参数拼接） → 执行 5 大语义故障注入器 → 按原协议（OpenAI Chat / Responses / Anthropic）重新分片流式回吐，并可在尾部继续叠加 `stream_sabotage` 断流。
+1. **纯传输流式模式（无语义重写规则 + 无延迟工具匹配语义规则 + `forward` 模式）**：直接异步 `async for` 逐帧透传上游 SSE，零全量缓冲；若命中 `stream_sabotage`，按 `delay_ms` / `chunk_delay_ms` 实时注入抖动并在到达第 `truncate_after_chunks` 帧时立刻硬截断连接。
+2. **语义流式改写模式（命中任意语义背叛规则或 VCR 录播）**：收集上游（或卡带/Mock）SSE 事件流 → 通过 `protocols.py` 无损重组为标准结构化消息（含文本与流式 `tool_calls` 参数拼接） → 执行 6 大语义故障注入器（并防止二次工具匹配重复累加有状态计数器） → 按原协议（OpenAI Chat / Responses / Anthropic）重新分片流式回吐，并可在尾部继续叠加 `stream_sabotage` 断流。
 
 ---
 

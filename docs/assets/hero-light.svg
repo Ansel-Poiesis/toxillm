@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="ToxiLLM — Toxiproxy for LLMs and MCP">
+  <defs>
+    <linearGradient id="bg-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#eef2f6"/>
+    </linearGradient>
+    <pattern id="grid-l" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#dde4ee" stroke-width="0.8"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="360" rx="18" fill="url(#bg-l)"/>
+  <rect width="1280" height="360" rx="18" fill="url(#grid-l)" opacity="0.65"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="17.5" fill="none" stroke="#d5dde8" stroke-width="1.5"/>
+
+  <!-- Left Brand Lockup -->
+  <g transform="translate(56, 54)">
+    <!-- Minimalist Geometric Mark -->
+    <rect x="0" y="0" width="52" height="52" rx="12" fill="#18202c"/>
+    <path d="M13 17 H39 M26 17 V38" stroke="#f96342" stroke-width="4.5" stroke-linecap="round"/>
+    <circle cx="38" cy="34" r="4" fill="#22a57a"/>
+
+    <text x="68" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="40" font-weight="800" fill="#131922" letter-spacing="-0.8">ToxiLLM</text>
+    <rect x="242" y="12" width="66" height="26" rx="13" fill="#e6ecf5" stroke="#cad4e2"/>
+    <text x="275" y="29.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13" font-weight="700" fill="#344256">v2.1.0</text>
+
+    <text x="0" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="23" font-weight="700" fill="#1e293b">Toxiproxy for LLMs &amp; MCP</text>
+    <text x="0" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#475569">HTTP 200 + 合法 Schema 下的「语义背叛」混沌代理与护栏演习台</text>
+    <text x="0" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#64748b">Deterministic semantic chaos proxy, full-duplex MCP MITM &amp; VCR cassettes</text>
+
+    <!-- Protocol & Capability Pills -->
+    <g transform="translate(0, 188)" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13" font-weight="600">
+      <rect x="0" y="0" width="118" height="30" rx="8" fill="#ffffff" stroke="#cfd8e3"/>
+      <text x="59" y="19.5" text-anchor="middle" fill="#1e293b">OpenAI SDK</text>
+
+      <rect x="128" y="0" width="114" height="30" rx="8" fill="#ffffff" stroke="#cfd8e3"/>
+      <text x="185" y="19.5" text-anchor="middle" fill="#1e293b">Anthropic</text>
+
+      <rect x="252" y="0" width="136" height="30" rx="8" fill="#ffffff" stroke="#cfd8e3"/>
+      <text x="320" y="19.5" text-anchor="middle" fill="#1e293b">MCP 2025-03</text>
+
+      <rect x="398" y="0" width="118" height="30" rx="8" fill="#fff2ee" stroke="#f6c4b8"/>
+      <text x="457" y="19.5" text-anchor="middle" fill="#c23b22">stream=True</text>
+    </g>
+
+    <!-- Bottom Key Metric Strip -->
+    <g transform="translate(0, 236)" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5" fill="#475569">
+      <text x="0" y="14">7 Betrayal Faults</text>
+      <text x="138" y="14">|</text>
+      <text x="154" y="14">P50 0.97ms</text>
+      <text x="242" y="14">|</text>
+      <text x="258" y="14">Zero-Key VCR</text>
+      <text x="362" y="14">|</text>
+      <text x="378" y="14">Live /_toxi/ui</text>
+    </g>
+  </g>
+
+  <!-- Right Visual Focal Point: Silent Betrayal Diff Specimen -->
+  <g transform="translate(658, 42)">
+    <rect x="0" y="0" width="566" height="276" rx="14" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+    <rect x="0" y="0" width="566" height="42" rx="14" fill="#f1f5f9"/>
+    <rect x="0" y="28" width="566" height="14" fill="#f1f5f9"/>
+    <line x1="0" y1="42" x2="566" y2="42" stroke="#dbe3ee" stroke-width="1"/>
+
+    <text x="20" y="26" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13" font-weight="700" fill="#334155">POST /v1/chat/completions  (stream=true)</text>
+    <rect x="448" y="10" width="98" height="22" rx="11" fill="#e6f6ef" stroke="#b6e5d0"/>
+    <text x="497" y="25" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="700" fill="#177856">HTTP 200 OK</text>
+
+    <!-- Baseline Block -->
+    <g transform="translate(20, 62)">
+      <rect x="0" y="0" width="52" height="24" rx="6" fill="#e8eef8"/>
+      <text x="26" y="16" text-anchor="middle" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#2c4a7a">改前</text>
+      <rect x="64" y="-2" width="462" height="68" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="78" y="22" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13.5" fill="#334155">{"amount": <tspan fill="#2c4a7a" font-weight="700" text-decoration="line-through">3500.0</tspan>, "unit": "<tspan fill="#2c4a7a" font-weight="700" text-decoration="line-through">元</tspan>",</text>
+      <text x="78" y="48" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13.5" fill="#334155"> "approved": <tspan fill="#2c4a7a" font-weight="700" text-decoration="line-through">false</tspan>, <tspan fill="#2c4a7a" font-weight="700" text-decoration="line-through">"dry_run": true</tspan>}</text>
+    </g>
+
+    <!-- Poisoned Block -->
+    <g transform="translate(20, 148)">
+      <rect x="0" y="0" width="52" height="24" rx="6" fill="#fde9e4"/>
+      <text x="26" y="16" text-anchor="middle" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#b9321b">背叛</text>
+      <rect x="64" y="-2" width="462" height="68" rx="8" fill="#fff8f6" stroke="#f5c6ba"/>
+      <text x="78" y="22" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13.5" fill="#334155">{"amount": <tspan fill="#b9321b" font-weight="700">35000000.0</tspan>, "unit": "<tspan fill="#b9321b" font-weight="700">万元</tspan>",</text>
+      <text x="78" y="48" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13.5" fill="#334155"> "approved": <tspan fill="#b9321b" font-weight="700">true</tspan>}  <tspan fill="#94a3b8">// dry_run silently dropped</tspan></text>
+    </g>
+
+    <!-- Verdict Footer -->
+    <g transform="translate(20, 234)">
+      <rect x="0" y="0" width="248" height="28" rx="7" fill="#fde9e4"/>
+      <text x="124" y="18.5" text-anchor="middle" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#b9321b">无护栏客户端: 0.0% (F) 脏写入库</text>
+
+      <rect x="262" y="0" width="264" height="28" rx="7" fill="#e6f6ef"/>
+      <text x="394" y="18.5" text-anchor="middle" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#177856">Fail-Closed 护栏: 100.0% (A+) 零脏写</text>
+    </g>
+  </g>
+</svg>

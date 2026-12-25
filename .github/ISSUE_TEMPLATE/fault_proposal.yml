@@ -1,0 +1,38 @@
+name: Propose a Betrayal Fault Injector
+description: Suggest a new realistic HTTP-200 semantic betrayal or MCP chaos scenario.
+labels: ["enhancement"]
+body:
+  - type: input
+    id: fault_name
+    attributes:
+      label: Proposed fault_type name
+      placeholder: "e.g. timezone_shift, currency_swap, duplicate_tool_call"
+    validations:
+      required: true
+  - type: textarea
+    id: failure_mode
+    attributes:
+      label: Real-world failure mode
+      description: What silent production failure does this fault simulate while keeping HTTP 200 and JSON Schema valid?
+    validations:
+      required: true
+  - type: textarea
+    id: before_after
+    attributes:
+      label: Concrete Before / After payload example
+      description: Show a minimal baseline payload and the desired mutated payload.
+      render: json
+    validations:
+      required: true
+  - type: dropdown
+    id: stages
+    attributes:
+      label: Target pipeline stage
+      options:
+        - llm_response (and stream=True)
+        - llm_stream (transport)
+        - mcp_request
+        - mcp_response
+        - Multiple stages
+    validations:
+      required: true

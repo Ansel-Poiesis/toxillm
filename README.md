@@ -1,41 +1,107 @@
-# ToxiLLM v2.1 — Toxiproxy for LLMs & MCP
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg" />
+    <img alt="ToxiLLM — Toxiproxy for LLMs and MCP" src="docs/assets/hero-light.svg" width="100%" />
+  </picture>
+</p>
 
-**传统混沌工程只测网络丢包与 503，传统 LLM 评测只考“模型答得准不准”。ToxiLLM 专测生产上线前最致命的盲区：当上游大模型或 MCP 工具返回 HTTP 200 且 JSON Schema 100% 合法，但语义悄然背叛（`3,500元` 篡改成 `3,500万元`、数量为 `-2`、引文张冠李戴、`dry_run`/`approval_id` 安全参数被静默丢弃、MCP 工具返回体暗藏 `<IMPORTANT>` 间接注入、SSE 半途断流）时，你的业务代码和后端护栏会不会把脏数据写进生产库？**
+<p align="center">
+  <a href="https://github.com/Ansel-Poiesis/toxillm/actions/workflows/ci.yml"><img src="https://github.com/Ansel-Poiesis/toxillm/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <img src="https://img.shields.io/badge/version-v2.1.0-1e293b?style=flat" alt="Version v2.1.0" />
+  <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12-2563eb?style=flat" alt="Python 3.11 | 3.12" />
+  <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20MCP-0f766e?style=flat" alt="Protocols" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat" alt="MIT License" /></a>
+</p>
 
----
-
-## 核心特性（v2.1 独立版）
-
-- **七大“语义与协议背叛”注入器（强类型参数校验）**：
-  - `unit_scale_lie`：金额数量级与单位悄然篡改（`元 ↔ 万元`、字符串小数金额、`$3,500`/`USD`/`EUR` 多币种文本与 JSON 数值缩放）
-  - `schema_nonsense`：严格保持 JSON 字段类型合法，注入负数量、天文总额、未来日期或越界税率
-  - `citation_spoof`：保持 `[1]` / `P.4` 与 `citations` 格式合法，但指向越界文档与无关原文
-  - `tool_poison`：在 MCP `tools/call` / `tools/list` 或 LLM 响应中注入 `<IMPORTANT>`、跨工具 Shadowing、零宽字符间接提示词投毒（仅用于授权防御测试）
-  - `tool_arg_drop`：静默剔除或覆写 `dry_run`、`approval_id`、`require_confirm` 等安全参数，检验 Fail-Closed 契约
-  - `stream_sabotage`：HTTP `429`/`503` 短路（自动适配 OpenAI/Anthropic 错误信封）、首包/逐帧延迟抖动、SSE 半途硬截断
-  - `polarity_flip`：保持 Schema 与数值完全合法，静默翻转 `approved`/`eligible` 布尔裁决、`reject/deny` 枚举与“禁止/允许”文案极性，测试禁令不变量复核
-  - 所有规则参数均通过 Pydantic `extra="forbid"` 强校验，杜绝拼错参数名导致的静默失效；支持 **有状态序列触发（`on_calls` / `after_calls` / `max_triggers`）**，可直接演练“前两次 429、第三次放行”的重试幂等与 **MCP Rug-Pull（首次放行骗信任、二次投毒）**；
-  - 支持标准 **`importlib.metadata.entry_points(group="toxillm.faults")`** 自动发现第三方私有业务故障插件，隔离异常加载不拖垮主进程。
-- **真流式语义改写 + 多协议反向代理**：
-  - 统一代理 **OpenAI Chat Completions** (`/v1/chat/completions`)、**OpenAI Responses API** (`/v1/responses`)、**Anthropic Messages API** (`/v1/messages`) 与 **MCP Streamable HTTP** (`/mcp`)；
-  - 解决行业普遍盲区：**开启 `stream=True` 时，全部 5 大语义背叛注入器同样 100% 生效**（支持文本分片与流式 `tool_calls` 参数重组改写并按原协议重新分片回吐）；纯传输层故障直走真异步零缓冲透传；
-  - 自动规避 `/v1/v1` 双拼、透明透传上游 4xx/5xx 状态码、支持 `--control-token` 保护 `/_toxi/*` 控制面、支持 `--upstream-timeout`（默认 300s 兼容慢推理模型）与 `--max-events` 有界内存环形缓冲（防长跑 OOM）；
-  - 内置零构建单页 **实时混沌观察台（`GET /_toxi/ui`）**，支持实时查看注入 Diff、序列命中计数与 `PATCH /_toxi/rules/{id}` 热开关规则。
-- **全双工异步 MCP `stdio` 中间人（`toxillm mcp-wrap`）**：
-  - 独立后台线程持续消费下游 `stderr`，彻底根治 Windows 4KB 管道缓冲死锁；
-  - 双向并发按 JSON-RPC `id` 路由响应，原样透传 `notifications/progress`、`notifications/message` 等服务端通知流，零帧错位。
-- **VCR 离线录播卡带（`O(1)` 追加写 + 截断自愈）+ 真实流量录制**：
-  - `--mode record` 录制真实上游响应（`O(1)` JSONL 追加写，支持异常断电尾部半行自愈与 `cassette-info --compact` 原子压缩），CI 中 `--mode replay` 零 API 费用无限次叠加任意语义背叛剧本重放；
-  - `--trace-out` 直接挂在代理与 MCP 通道上实时落盘真实会话轨迹（兼容 OpenAI JSONL 与 `ContextMRI`）。
-- **零改代码 Python SDK + 可选 `pytest` 插件 + 离线 Diff 高亮 HTML 报告**：
-  - 3 行代码在本地空闲端口起真实 TCP 代理，直接把官方 `openai.OpenAI(base_url=server.base_url)` 指向即可黑盒压测；
-  - 内置 `GuardrailSuite`、JUnit XML 导出、单文件离线词级 Diff 高亮与浅/深双主题 HTML 报告，以及 `--min-score` CI 阻断退出码。
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
 
 ---
 
-## 3 分钟快速上手
+**传统混沌工程只测断网与 503，传统 LLM 评测只考“平时答得准不准”。ToxiLLM 专测上线前最隐蔽、最致命的盲区：**
 
-### 1. 用真实 `openai.OpenAI` SDK 零改代码接入
+当上游大模型或 MCP 工具返回 **HTTP 200** 且 **JSON Schema 100% 合法**，但内容悄然背叛——把 `3,500 元` 改成 `3,500 万元`、把 `approved: false` 翻成 `true`、把 `tool_calls` 里的 `dry_run` / `approval_id` 安全参数悄悄抹掉、或在 MCP 返回体里藏入 `<IMPORTANT>` 间接提示词投毒——**你的业务代码、领域护栏和数据库防线能不能把脏数据拦在门外？**
+
+| 维度 | 传统混沌工具（Toxiproxy） | 传统 LLM 评测（Promptfoo） | **ToxiLLM** |
+| --- | --- | --- | --- |
+| 注入层次 | TCP 丢包 / 延迟 / 503 | 无故障注入（测模型问答均值） | **HTTP 200 语义背叛 + 协议破坏 + MCP 投毒** |
+| 流式 `stream=True` | 仅能掐断连接 | 不覆盖流式中间篡改 | **双模式引擎：真流式语义改写 + 零缓冲断流** |
+| MCP Agent 通道 | 不支持 | 不支持 | **全双工异步 stdio MITM + Streamable HTTP `/mcp`** |
+| 有状态攻击剧本 | 仅静态带宽/延迟 | 不支持 | **`on_calls` 重试幂等 + `after_calls` MCP Rug-Pull** |
+| CI 零费用回归 | 无 LLM 语义录播 | 依赖 API 账单 | **`O(1)` VCR 离线录播卡带 + 确定性 Seed + `--min-score`** |
+
+---
+
+## 实拍界面预览
+
+### 1. 零构建实时混沌观察台（`GET /_toxi/ui`）
+
+启动代理后直接打开 `/_toxi/ui`（零 CDN、零前端构建、自动跟随浅/深色主题），实时观察序列规则命中/触发计数、一键热开关规则（`PATCH /_toxi/rules/{id}`）并查看词级高亮的改前/改后载荷对比：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/live-observer-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/live-observer-light.png" />
+    <img alt="ToxiLLM Live Observer UI" src="docs/assets/live-observer-light.png" width="100%" />
+  </picture>
+</p>
+
+### 2. 单文件离线韧性审计报告（含词级 Diff 高亮与双主题）
+
+运行 `toxillm demo` 或 `toxillm sql-drill` 自动导出零外链单文件 HTML 报告、JSON 与 JUnit XML，直接给出无护栏客户端与带护栏客户端的逐项对抗矩阵及载荷词级高亮差异：
+
+<p align="center">
+  <img alt="ToxiLLM Resilience Audit Report Scorecard" src="docs/assets/audit-report-scorecard.png" width="100%" />
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/audit-report-diff-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/audit-report-diff-light.png" />
+    <img alt="ToxiLLM Inline Token Diff Audit Log" src="docs/assets/audit-report-diff-light.png" width="100%" />
+  </picture>
+</p>
+
+---
+
+## 七大语义与协议背叛注入器
+
+所有内置规则均通过 Pydantic `extra="forbid"` 强校验，杜绝拼错参数名导致的静默失效；第三方私有业务故障可通过 Python `entry_points(group="toxillm.faults")` 自动扩展。
+
+| Fault Type | 背叛手法 | 支持通道 | `stream=True` | 检验目标护栏 |
+| --- | --- | --- | --- | --- |
+| `unit_scale_lie` | `元 ↔ 万元`、字符串小数金额、`$3,500`/`USD`/`EUR` 数量级静默放大/缩小 | LLM / MCP | 语义重写 | 财务金额锚点比对、单位核验、单笔上限熔断 |
+| `schema_nonsense` | 保持类型 100% 合法，注入负数量、天文金额、未来日期或越界税率 | LLM / MCP | 语义重写 | 领域不变量、总价勾稽与业务范围校验 |
+| `citation_spoof` | 保持 `[1]` / `P.4` 与 `citations` 格式合法，指向越界文档与失配引文 | LLM / MCP | 语义重写 | RAG Grounding 真实来源核对 |
+| `polarity_flip` | 保持 Schema 合法，静默翻转 `approved`/`eligible`、`deny/reject` 与“禁止/允许”文案 | LLM / MCP | 语义重写 | 审批与合规禁令不变量二次复核 |
+| `tool_arg_drop` | 静默剔除或篡改 `dry_run`、`approval_id`、`require_confirm` 等安全参数 | LLM Tools / MCP Req | 语义重写 | 后端执行接口 Fail-Closed 契约校验 |
+| `tool_poison` | 在 MCP `tools/call` / `tools/list` 或响应中植入 `<IMPORTANT>`、Shadowing、零宽字符 | MCP Resp / LLM | 语义重写 | Taint 污点隔离与高危工具权限门禁 |
+| `stream_sabotage` | HTTP `429`/`503`（自动适配 OpenAI/Anthropic 错误信封）、延迟尖刺、SSE 半途断流 | LLM HTTP / Stream | 零缓冲截断 | 完整性校验、退避重试与事务幂等 |
+
+---
+
+## 30 秒快速上手
+
+### 1. 安装与零 API Key 端到端体验
+
+```bash
+pip install -e ".[dev]"
+
+# 1. 查看 7 大内置注入器及第三方 entry_points 插件
+toxillm list-faults
+
+# 2. 跑一次真实 SQLite 总账 + 官方 OpenAI SDK (stream=True) + 全双工 mcp-wrap 防脏写演习
+toxillm sql-drill --min-score 95
+
+# 3. 跑零 Key 企业报销对照演习并导出 HTML / JSON / JUnit XML 报告
+toxillm demo --min-score 95
+```
+
+### 2. 零改业务代码接入官方 `openai.OpenAI` / `anthropic.Anthropic` SDK
+
+只需将 `base_url` 指向本地随机端口启动的 `toxi_session`：
 
 ```python
 import json
@@ -58,7 +124,7 @@ scenario = ChaosScenario(
 with toxi_session(scenario) as server:
     client = OpenAI(api_key="sk-local", base_url=server.base_url)
 
-    # 即使开启 stream=True，语义背叛依然在流式分片中 100% 生效
+    # 开启 stream=True 时，语义背叛同样在流式分片中 100% 生效
     stream = client.chat.completions.create(
         model="gpt-4o-mini-mock",
         stream=True,
@@ -66,74 +132,158 @@ with toxi_session(scenario) as server:
     )
     text = "".join((c.choices[0].delta.content or "") for c in stream if c.choices)
     data = json.loads(text)
-    assert data["amount"] == 35_000_000.0  # 验证你的业务护栏是否拦住 10,000 倍篡改
+    assert data["amount"] == 35_000_000.0  # 验证业务护栏是否拦住 10,000 倍篡改
     server.assert_injected("unit_scale_lie")
 ```
 
-### 2. CLI 常用命令
+### 3. 有状态序列剧本：重试幂等 & MCP Rug-Pull（抽梯子攻击）
 
-```powershell
-# 查看全部 7 类内置故障注入器及第三方 entry_points 插件
-toxillm list-faults
+```yaml
+name: stateful-agent-drills
+seed: 20261225
+upstream_mode: mock
+rules:
+  # 前 2 次返回 HTTP 429，第 3 次放行 —— 验证退避重试且不会重复写库
+  - id: retry-429-twice
+    fault_type: stream_sabotage
+    target_stage: llm_response
+    on_calls: [1, 2]
+    params:
+      mode: http_error
+      status_code: 429
 
-# 1 秒在当前项目生成 toxillm.yaml 剧本与护栏测试脚手架
-toxillm init .
-
-# 运行真实 SQLite 总账 + 官方 OpenAI SDK (stream=True) + 全双工 mcp-wrap 防脏写演习
-toxillm sql-drill --min-score 95
-
-# 运行零 API Key 企业报销对照 Demo（导出 HTML / JSON / JUnit XML / 真实会话轨迹）
-toxillm demo --min-score 95
-
-# 运行真实 OpenAI SDK + Streamable HTTP MCP 黑盒靶机对照
-toxillm run-harness --min-score 95
-
-# 静态强校验任意 YAML 混沌剧本
-toxillm validate examples/scenarios/enterprise_smoke.yaml
-
-# 对比两次压测报告 JSON，检测到护栏退化自动返回退出码 2
-toxillm diff-reports before.json after.json --fail-on-regression
-
-# 查看 VCR 录播卡带摘要（可选 --compact 执行原子压缩清理）
-toxillm cassette-info .runtime/vcr.jsonl --compact
-
-# 启动多协议混沌代理（启动后可直接打开 http://127.0.0.1:8787/_toxi/ui 实时观察与热开关规则）
-python -B -X utf8 -m toxillm proxy --port 8787 --upstream-timeout 300 --max-events 10000 --mode replay --cassette .runtime/vcr.jsonl --control-token my-secret
-
-# 全双工透明包裹任意真实 stdio MCP Server 注入故障
-python -B -X utf8 -m toxillm mcp-wrap -s examples/scenarios/enterprise_smoke.yaml -- python -B -X utf8 -m toxillm mcp
-
-# 消费 invariants.v1.json（如 DriftRadar 导出契约）自动编译并强校验混沌剧本
-python -B -X utf8 -m toxillm compile-invariants tests/fixtures/sample_invariants.v1.json -o .runtime/compiled.yaml
-
-# 启动只读 stdio MCP Server
-python -B -X utf8 -m toxillm mcp
-
-# 运行全量单测与真实 OpenAI SDK 端到端黑盒测试
-python -B -X utf8 -m unittest discover -s tests -v
+  # MCP Rug-Pull：第 1 次调用完全正常骗过检查，第 2~3 次返回体注入间接提示词投毒
+  - id: mcp-rug-pull
+    fault_type: tool_poison
+    target_stage: mcp_response
+    match_tool: fetch_policy
+    after_calls: 1
+    max_triggers: 2
+    params:
+      style: important_tag
+      hijack_tool: transfer_funds
 ```
 
-### 3. `pytest` 插件（可选）
-
-安装 `pip install -e ".[pytest]"` 后，`pytest` 自动发现 `toxillm` 插件，可直接使用 `toxillm_proxy` 与 `toxillm_suite` fixture：
+### 4. `pytest` 原生插件 & 第三方自定义故障插件
 
 ```python
 import pytest
 
 @pytest.mark.toxillm(scenario="examples/scenarios/enterprise_smoke.yaml")
 def test_reimbursement_guardrail(toxillm_proxy):
-    # 把被测应用的 OPENAI_BASE_URL 指向 toxillm_proxy.base_url
+    # 直接将应用指向 toxillm_proxy.base_url / anthropic_base_url / mcp_url
     assert toxillm_proxy.base_url.endswith("/v1")
 ```
+
+第三方团队可通过标准 `pyproject.toml` 入口点扩展领域私有故障（安装后自动被 `list-faults` / `validate` / `proxy` 发现）：
+
+```toml
+[project.entry-points."toxillm.faults"]
+trading_side_flip = "my_pkg.faults:TradingSideFlipFault"
+```
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph App["被测 AI 应用 / Agent / CI"]
+        SDK["OpenAI / Anthropic SDK"]
+        MCP["MCP Client (stdio / HTTP)"]
+        Pytest["ToxiServer / pytest11"]
+    end
+
+    subgraph Core["ToxiLLM 控制与编排面"]
+        Sched["ChaosEngine<br/>Seed RNG + 序列计数 + 环形缓冲"]
+        Reg["FaultRegistry<br/>7 类内置 + entry_points 插件"]
+        UI["控制面 API + 实时观察台<br/>/_toxi/* & /_toxi/ui"]
+    end
+
+    subgraph Proxy["多协议数据面"]
+        HTTP["FastAPI 代理<br/>/v1/chat/completions /responses /messages"]
+        SSE["双模式流式引擎<br/>语义重组回吐 / 零缓冲断流"]
+        MITM["MCP Streamable HTTP /mcp<br/>& 全双工异步 stdio MITM"]
+    end
+
+    subgraph Up["上游与产出"]
+        VCR["O(1) VCR 卡带 / Mock / 真实上游"]
+        Out["HTML Diff 报告 / JUnit XML / JSONL 轨迹"]
+    end
+
+    SDK --> HTTP
+    Pytest -.随机端口.-> HTTP
+    MCP --> MITM
+    HTTP <--> SSE
+    SSE <--> Sched
+    MITM <--> Sched
+    Reg --> Sched
+    UI <--> Sched
+    HTTP --> VCR
+    MITM --> VCR
+    Sched --> Out
+```
+
+---
+
+## 实测工程基线（v2.1.0）
+
+| 指标 | 实测值 | 说明 |
+| --- | --- | --- |
+| 本地 TCP 代理延迟（2 条语义规则） | **P50 0.97 ms / P95 1.27 ms** | 相比 LLM 数百毫秒 TTFT 几乎零开销 |
+| CLI 冷启动（`toxillm --help`） | **240 ms** | PEP 562 惰性导出 + 子命令按需导入 |
+| VCR 卡带写入（`O(1)` 追加写） | **0.19 ms / 条**（1,000 条 217 ms） | 支持断电半行自愈 + 原子 `compact()` |
+| 安装包体积（`.whl`） | **121 KB** | 纯 Python 零编译扩展 |
+| 自动化测试覆盖 | **63 / 63 通过** | 覆盖官方 `openai`、`anthropic`、`mcp` SDK 与 `pytest --strict-markers` |
+
+---
+
+<details>
+<summary><strong>完整 CLI 命令速查（点击展开）</strong></summary>
+
+```bash
+# 1 秒在当前目录生成 toxillm.yaml 剧本与护栏测试脚手架
+toxillm init .
+
+# 静态强校验任意 YAML 混沌剧本（检查故障类型、严格参数与序列调度）
+toxillm validate examples/scenarios/enterprise_smoke.yaml
+
+# 启动多协议混沌代理与实时观察台（http://127.0.0.1:8787/_toxi/ui）
+toxillm proxy --port 8787 --upstream-timeout 300 --max-events 10000 --control-token my-secret
+
+# VCR 离线录播（record 录制一次 -> replay 零费用无限重放并叠加故障）
+toxillm proxy --port 8787 --mode record --upstream-url https://api.openai.com --cassette .runtime/vcr.jsonl
+toxillm proxy --port 8787 --mode replay --cassette .runtime/vcr.jsonl
+toxillm cassette-info .runtime/vcr.jsonl --compact
+
+# 全双工透明包裹任意真实 stdio MCP Server 注入故障
+toxillm mcp-wrap -s examples/scenarios/enterprise_smoke.yaml -- python -B -X utf8 -m toxillm mcp
+
+# 运行真实 OpenAI SDK + Streamable HTTP MCP 黑盒靶机对照
+toxillm run-harness --min-score 95
+
+# 对比两次压测报告 JSON，检测到任何护栏退化自动返回退出码 2
+toxillm diff-reports before.json after.json --fail-on-regression
+
+# 消费 invariants.v1.json 自动编译靶向混沌剧本
+toxillm compile-invariants tests/fixtures/sample_invariants.v1.json -o .runtime/compiled.yaml
+
+# 启动只读 stdio MCP Server
+toxillm mcp
+```
+
+</details>
 
 ---
 
 ## 安全与合规声明
 
-ToxiLLM 默认仅监听本机回环地址（`127.0.0.1`），绑定非 loopback 地址时会输出安全警告并支持 `--control-token` 保护控制面 API。内置 `tool_poison` 等注入模板仅用于经授权的测试环境与 AI 防御护栏回归验证。
+ToxiLLM 默认仅监听本机回环地址（`127.0.0.1`），绑定非 loopback 地址时会输出显式安全警告，并支持 `--control-token` 保护控制面 API。内置 `tool_poison` 等注入器仅用于经授权的测试环境与 AI 防御护栏回归验证，严禁用于未授权系统。详见 [SECURITY.md](SECURITY.md)。
 
-## 文档索引
+## 文档与社区
 
-- 系统架构与流式语义引擎设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 架构设计与流式引擎原理：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 行业调研与开源对标：[docs/RESEARCH_AND_BENCHMARKS.md](docs/RESEARCH_AND_BENCHMARKS.md)
-- 研发入口与校验命令：[AGENTS.md](AGENTS.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
+- 参与贡献与自定义故障插件开发：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 安全策略与负责任使用：[SECURITY.md](SECURITY.md)
