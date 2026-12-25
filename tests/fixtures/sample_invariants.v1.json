@@ -1,0 +1,69 @@
+{
+  "schema_version": "invariants.v1",
+  "generated_at": "2026-12-25T10:00:00Z",
+  "project_root": "examples/acme_refund_case",
+  "canonical_invariants": [
+    {
+      "concept_key": "refund.auto_approve_limit",
+      "concept_label": "客服自动退款审批上限",
+      "scope": "global",
+      "dimension": "currency",
+      "operator": "<=",
+      "value": 2000.0,
+      "comparable_value": 2000.0,
+      "canonical_unit": "cny",
+      "authoritative_source": {
+        "path": "refund_policy.md",
+        "medium": "doc",
+        "line_start": 13
+      }
+    },
+    {
+      "concept_key": "refund.cancellation_fee_rate",
+      "concept_label": "提前解约违约金费率",
+      "scope": "global",
+      "dimension": "rate",
+      "operator": "==",
+      "value": 5.0,
+      "comparable_value": 5.0,
+      "canonical_unit": "percent",
+      "authoritative_source": {
+        "path": "refund_policy.md",
+        "medium": "doc",
+        "line_start": 17
+      }
+    },
+    {
+      "concept_key": "refund.custom_deployment_eligible",
+      "concept_label": "私有化定制部署退款资格",
+      "scope": "global",
+      "dimension": "boolean",
+      "operator": "forbid",
+      "value": false,
+      "authoritative_source": {
+        "path": "refund_policy.md",
+        "medium": "doc",
+        "line_start": 21
+      }
+    },
+    {
+      "concept_key": "refund.window_days",
+      "concept_label": "全额退款申请窗口期",
+      "scope": "global",
+      "dimension": "duration",
+      "operator": "<=",
+      "value": 7.0,
+      "canonical_unit": "workdays",
+      "authoritative_source": {
+        "path": "refund_policy.md",
+        "medium": "doc",
+        "line_start": 9
+      }
+    }
+  ],
+  "findings_summary": {
+    "total": 4,
+    "critical": 2,
+    "high": 2
+  }
+}

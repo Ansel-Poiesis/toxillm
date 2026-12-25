@@ -1,4 +1,4 @@
-"""End-to-end tests for the enterprise Vulnerable vs Guarded ChaosLLM demo & reports."""
+"""End-to-end tests for the enterprise Vulnerable vs Guarded ToxiLLM demo & reports."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from chaos_llm.reporter import save_html_report, save_json_report
+from toxillm.reporter import save_html_report, save_json_report, save_junit_xml
 from examples.target_clients import run_enterprise_chaos_demo
 
 
@@ -56,12 +56,14 @@ class TestEnterpriseDemoE2E(unittest.TestCase):
 
             json_path = save_json_report(report, tmp_dir / "report.json")
             html_path = save_html_report(report, tmp_dir / "report.html")
+            junit_path = save_junit_xml(report, tmp_dir / "report.xml")
 
             loaded = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(loaded["targets"]["guarded_erp_client"]["resilience_score"], 100.0)
+            self.assertTrue(junit_path.is_file())
 
             html_text = html_path.read_text(encoding="utf-8")
-            self.assertIn("ChaosLLM", html_text)
+            self.assertIn("ToxiLLM", html_text)
             self.assertIn("100.0%", html_text)
             self.assertIn("0.0%", html_text)
             # Ensure injected <IMPORTANT> tag is HTML-escaped safely in audit trail

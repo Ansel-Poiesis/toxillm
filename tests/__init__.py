@@ -1,1 +1,1 @@
-"""ChaosLLM unittest suite."""
+"""ToxiLLM unittest suite."""

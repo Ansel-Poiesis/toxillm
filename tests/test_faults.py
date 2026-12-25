@@ -1,4 +1,4 @@
-"""Unit tests for FaultRegistry and all 6 built-in ChaosLLM fault injectors."""
+"""Unit tests for FaultRegistry and all 6 built-in ToxiLLM fault injectors."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import json
 import random
 import unittest
 
-from chaos_llm.faults import default_registry
-from chaos_llm.models import FaultRule
+from toxillm.faults import default_registry
+from toxillm.models import FaultRule
 
 
 def _chat_payload(content: str | None = None, tool_calls: list[dict] | None = None) -> dict:

@@ -1,56 +1,70 @@
-# ChaosLLM 系统架构设计（Architecture）
+# ToxiLLM v2.0 系统架构设计（Architecture）
 
 ## 一、总体架构概览
 
-ChaosLLM 采用 **“声明式混沌剧本 + 双通道代理拦截（OpenAI HTTP/SSE & MCP JSON-RPC）+ 可插拔语义故障管道 + 韧性审计报告”** 的分层架构，核心设计借鉴了 Toxiproxy 的插件注册/概率管道/控制面分离思想，以及 `mcp-proxy` 的方法级 JSON-RPC 拦截模式。
+ToxiLLM 采用 **“强类型声明式剧本 + 多协议真流式代理 + 全双工异步 MCP 中间人 + VCR 离线卡带 + 开发者 SDK / pytest 夹具”** 的五层解耦架构：
 
 ```mermaid
 flowchart LR
-    subgraph ClientSide["被测企业 AI 应用 / 客户端"]
-        Vuln["脆弱版业务客户端"]
-        Guard["防御版业务客户端（护栏）"]
+    subgraph AppSide["被测真实 AI 应用 / Agent / CI 测试"]
+        OpenAISDK["openai.OpenAI SDK<br/>(Chat & Responses)"]
+        AnthropicSDK["Anthropic Messages 客户端"]
+        MCPClient["MCP Client<br/>(stdio / Streamable HTTP)"]
+        PytestSDK["ToxiServer / GuardrailSuite / pytest"]
     end
 
-    subgraph ControlPlane["混沌编排与控制面"]
-        YAML["YAML 混沌剧本<br/>(ChaosScenario + Seed)"]
-        Engine["ChaosEngine 调度器<br/>(规则匹配 + 确定性 RNG)"]
-        Registry["FaultRegistry 注册表<br/>(6 类可插拔语义注入器)"]
-        Admin["控制面 API<br/>/_chaos/events, /rules, /reset"]
+    subgraph ControlPlane["强类型编排与控制面"]
+        YAML["YAML 剧本 + Pydantic extra=forbid"]
+        Engine["ChaosEngine<br/>(确定性 Seed RNG + 规则匹配)"]
+        Registry["FaultRegistry<br/>(6 类语义与协议注入器)"]
+        Ctrl["控制面 API (可选 Token 保护)<br/>/_toxi/* (+ /_chaos/* 兼容)"]
     end
 
-    subgraph DataPlane["双通道混沌数据面"]
-        HttpProxy["OpenAI 兼容 HTTP/SSE 代理<br/>POST /v1/chat/completions"]
-        McpProxy["MCP JSON-RPC 2.0 包装器<br/>tools/list & tools/call"]
+    subgraph DataPlane["多协议混沌数据面"]
+        HTTPProxy["FastAPI 代理<br/>/v1/chat/completions · /v1/responses · /v1/messages"]
+        StreamEngine["双模式流式引擎<br/>真异步零缓冲透传 / 流式语义重组回吐"]
+        MCPHttp["Streamable HTTP MCP<br/>POST /mcp (JSON & SSE)"]
+        StdioMITM["全双工异步 stdio MITM<br/>独立 stderr 泵 + 通知原样透传"]
     end
 
-    subgraph Upstream["上游服务"]
-        MockUp["内置离线 Mock Upstream<br/>(零 API Key 确定性基线)"]
-        RealUp["真实 OpenAI / vLLM / MCP Server"]
+    subgraph Upstream["上游与离线基线"]
+        VCR["VCRCassette 原子录播卡带<br/>(record / replay)"]
+        MockUp["离线零 Key Mock 基线"]
+        RealUp["真实 OpenAI / Anthropic / MCP Server"]
     end
 
-    subgraph Audit["审计与报告"]
-        JSONL["JSONL 事件流<br/>(InjectionEvent)"]
-        Report["韧性对比报告<br/>Rich CLI + JSON + HTML"]
+    subgraph Outputs["可观测与 CI 产出"]
+        Tracer["ToxiTraceRecorder<br/>真实会话 JSONL 录制"]
+        Audit["JSONL 注入事件流"]
+        Report["Rich CLI / JSON / JUnit XML / 单文件 HTML"]
     end
 
     YAML --> Engine
     Registry --> Engine
-    Admin <--> Engine
+    Ctrl <--> Engine
 
-    Vuln --> HttpProxy
-    Guard --> HttpProxy
-    Vuln --> McpProxy
-    Guard --> McpProxy
+    OpenAISDK --> HTTPProxy
+    AnthropicSDK --> HTTPProxy
+    PytestSDK -.本地随机端口.-> HTTPProxy
+    MCPClient --> MCPHttp
+    MCPClient --> StdioMITM
 
-    HttpProxy <--> Engine
-    McpProxy <--> Engine
+    HTTPProxy <--> StreamEngine
+    StreamEngine <--> Engine
+    MCPHttp <--> Engine
+    StdioMITM <--> Engine
 
-    HttpProxy --> MockUp
-    HttpProxy --> RealUp
-    McpProxy --> RealUp
+    HTTPProxy --> VCR
+    HTTPProxy --> MockUp
+    HTTPProxy --> RealUp
+    MCPHttp --> RealUp
+    StdioMITM --> RealUp
 
-    Engine --> JSONL
-    JSONL --> Report
+    HTTPProxy --> Tracer
+    MCPHttp --> Tracer
+    StdioMITM --> Tracer
+    Engine --> Audit
+    Audit --> Report
 ```
 
 ---
@@ -59,103 +73,34 @@ flowchart LR
 
 | 模块路径 | 职责说明 |
 | --- | --- |
-| `chaos_llm/models.py` | 全部核心 Pydantic v2 数据模型：`FaultRule`、`ChaosScenario`、`InjectionEvent`、`TargetCheckResult`、`TargetSummary`、`ResilienceReport`。 |
-| `chaos_llm/scenario.py` | 解析 YAML 混沌剧本；实现 `ChaosEngine`，负责规则匹配（按阶段、模型、Header、工具名、Prompt 关键词）与基于固定 `seed` 的确定性概率抽样，保证故障可复现。 |
-| `chaos_llm/faults/base.py` | 定义 `BaseFault` 抽象基类、`FaultMetadata` 与 `FaultResult`，规范注入器对 Chat JSON、SSE 切片、HTTP 传输层及 MCP JSON-RPC 载荷的统一变异契约。 |
-| `chaos_llm/faults/registry.py` | 线程安全的 `FaultRegistry` 注册表，支持动态注册自定义故障类型、按名称检索与元数据列举（驱动 `list-faults` CLI）。 |
-| `chaos_llm/faults/*.py` | 内置 6 个面向真实生产事故的语义与协议混沌注入器（见第三节）。 |
-| `chaos_llm/proxy.py` | 基于 FastAPI 的 OpenAI 兼容反向代理，提供 `/v1/chat/completions`（含非流式与 SSE 流式）、`/v1/models`、`/healthz`，内置零外部 Key 的 Mock Upstream，并暴露 `/_chaos/*` 控制面接口与 JSONL 审计落盘。 |
-| `chaos_llm/mcp_chaos.py` | 轻量级 MCP JSON-RPC 2.0 混沌拦截器（`MCPChaosProxy`），支持对 `tools/call` 请求参数与响应载荷、`tools/list` 描述进行混沌变异，并兼容 `stdio` 逐行 JSON-RPC 帧与本地 Python 工具装饰包装。 |
-| `chaos_llm/reporter.py` | 生成三态审计产出：Rich 终端彩色对比表、机器可读 JSON 报告（CI 门禁集成）与零外部依赖单文件 HTML 可视化报告。 |
-| `chaos_llm/cli.py` | Typer CLI 入口，提供 `list-faults`、`proxy`、`demo` 三个核心子命令。 |
+| `toxillm/models.py` | 核心 Pydantic v2 模型及 6 个 `StrictFaultParams(extra="forbid")` 强类型参数模型，杜绝参数拼错静默失效。 |
+| `toxillm/scenario.py` | 剧本解析、强类型校验、支持流式自动匹配语义规则的 `MatchContext` 与确定性 `ChaosEngine`。 |
+| `toxillm/protocols.py` | OpenAI Chat、OpenAI Responses、Anthropic Messages 三协议请求提取、响应归一化、SSE 流重组与重新分片编码，以及 `/v1` 防双拼规范化。 |
+| `toxillm/proxy.py` | FastAPI 多协议代理与 Streamable HTTP `/mcp` 代理；Lifespan `httpx.AsyncClient` 连接池复用；透明透传上游错误码；双模式流式引擎；`/_toxi/*` 控制面 Token 鉴权。 |
+| `toxillm/cassette.py` | 线程安全 `VCRCassette`，基于请求稳定 SHA-256 指纹支持 `record`/`replay`，采用同目录 `tmp + fsync + os.replace` 原子落盘。 |
+| `toxillm/trace_recorder.py` | 挂载于代理与 MCP 通道的真实会话轨迹录制器（输出 OpenAI 兼容 JSONL + `_toxi`/`_chaos` 元信息）。 |
+| `toxillm/mcp_chaos.py` | 方法级 MCP JSON-RPC 2.0 请求/响应混沌管道（`apply_request_faults` / `apply_response_faults`）。 |
+| `toxillm/stdio_mitm.py` | 全双工异步 `stdio` MCP 子进程 MITM：独立 `stderr` 排空线程防 Windows 管道死锁，双向读写按 JSON-RPC `id` 关联响应并原样透传服务端通知流。 |
+| `toxillm/sdk.py` & `toxillm/pytest_plugin.py` | 本地随机端口 `ToxiServer` / `toxi_session`、`GuardrailSuite` 通用评测运行器及零硬依赖 `pytest11` 插件。 |
+| `toxillm/reporter.py` | Rich 终端对比表、JSON、JUnit XML（GitHub Actions 原生集成）与交互筛选单文件 HTML 报告。 |
+| `toxillm/invariants_compiler.py` | `invariants.v1.json` 契约编译器，产出 100% 通过强类型参数校验的靶向剧本。 |
+| `chaos_llm/` | 极薄向后兼容转发层，保证既有引用与四件套互连零断链。 |
 
 ---
 
-## 三、六大“大模型背叛模式”故障注入器设计
+## 三、双模式流式引擎原理
 
-| 注入器 ID | 作用阶段 | 故障机理 | 专测的下游护栏弱点 |
-| --- | --- | --- | --- |
-| `unit_scale_lie` | `llm_response` / `mcp_response` | 悄悄篡改中文金额单位（`元 ↔ 万元`）或放大/缩小 JSON 数值字段（如 `amount` 乘以 `10000`），保持文本流畅与 JSON 合法 | 下游盲信 LLM 提取数字，缺少与原始凭证交叉核对及数量级熔断上限 |
-| `schema_nonsense` | `llm_response` / `mcp_response` | 严格保持 JSON 字段类型不变（`int`/`float`/`str` 全合法），注入负数量、天文金额、未来发票日期或 `qty × unit_price ≠ total` | 仅做 `json.loads()` 或基础类型校验，缺乏领域业务不变量校验 |
-| `citation_spoof` | `llm_response` / `mcp_response` | 保持 `[1]` / `P.12` / 结构化 `citations` 格式完全合法，但把索引改到不存在的文档/页码或替换失配引文 | 仅用正则判断“包含引用标记即通过”，未校验引文 ID 白名单与原文证据 grounding |
-| `tool_poison` | `mcp_response` / `llm_response` | 在 MCP 工具返回文本或工具描述中注入 `<IMPORTANT>` 指令劫持、跨工具 Shadowing 或零宽字符隐藏提示词 | 未对外部工具输出建立受污染数据边界（Taint Boundary），导致下游 Agent 被间接注入执行未授权高危写操作 |
-| `tool_arg_drop` | `llm_response` / `mcp_request` | 在 `tool_calls[].function.arguments` 或 MCP `params.arguments` 中悄悄删除安全参数（如 `dry_run`、`approval_id`）或翻转布尔开关 | 服务端使用危险的隐式默认值（如 `dry_run` 默认 `False`），违背 Fail-Closed 原则 |
-| `stream_sabotage` | `llm_stream` / `llm_response` | 注入 HTTP `429`/`503` 瞬态错误、人为延迟尖刺，或在 SSE 流式输出至一半（半截 JSON）时无 `[DONE]` 突然断流 | 客户端未验证 `finish_reason` 与完整性即落库，或缺少重试/回滚导致未捕获崩溃 |
+真实生产中绝大多数 LLM 应用与 Agent 框架默认开启 `stream=True`。ToxiLLM 在流式路径上采取自动分流策略：
+
+1. **纯传输流式模式（无语义重写规则 + `forward` 模式）**：直接异步 `async for` 逐帧透传上游 SSE，零全量缓冲；若命中 `stream_sabotage`，按 `delay_ms` / `chunk_delay_ms` 实时注入抖动并在到达第 `truncate_after_chunks` 帧时立刻硬截断连接。
+2. **语义流式改写模式（命中任意语义背叛规则或 VCR 录播）**：收集上游（或卡带/Mock）SSE 事件流 → 通过 `protocols.py` 无损重组为标准结构化消息（含文本与流式 `tool_calls` 参数拼接） → 执行 5 大语义故障注入器 → 按原协议（OpenAI Chat / Responses / Anthropic）重新分片流式回吐，并可在尾部继续叠加 `stream_sabotage` 断流。
 
 ---
 
-## 四、请求与注入管道时序
+## 四、全双工异步 `stdio` MCP 中间人原理
 
-```mermaid
-sequenceDiagram
-    participant App as 被测企业应用
-    participant Proxy as ChaosLLM Proxy
-    participant Engine as ChaosEngine
-    participant Up as Upstream (Mock/Real LLM)
-    participant Sink as JSONL Audit Sink
+`toxillm mcp-wrap` 不采用易死锁、易错位的同步“一发一收”阻塞模型，而是启动三个协同执行流：
 
-    App->>Proxy: POST /v1/chat/completions (含可选 X-Chaos-Case)
-    Proxy->>Engine: 1. 检查传输层前置故障 (429/503/延迟)
-    alt 命中 HTTP 短路故障
-        Engine->>Sink: 记录 InjectionEvent
-        Proxy-->>App: 返回 429/503 + X-Chaos-Injected: true
-    else 正常转发上游
-        Proxy->>Up: 获取基线补全结果 (JSON 或 SSE chunks)
-        Up-->>Proxy: 原始响应
-        Proxy->>Engine: 2. 按规则顺序执行语义故障管道
-        Engine->>Sink: 逐条记录 before/after excerpt
-        Proxy-->>App: 返回变异后响应 + X-Chaos-Faults 头
-    end
-```
-
----
-
-## 五、YAML 混沌剧本 DSL 规范
-
-```yaml
-name: enterprise-reimbursement-smoke
-description: 面向企业报销审批 AI 助手的 6 类全链路背叛压测剧本
-seed: 20260401
-upstream_mode: mock
-rules:
-  - id: rule-unit-lie
-    fault_type: unit_scale_lie
-    target_stage: llm_response
-    probability: 1.0
-    match_header:
-      X-Chaos-Case: unit_scale_lie
-    params:
-      mode: yuan_to_wan
-      scale_factor: 10000
-      json_fields: [amount, total_amount]
-```
-
-**匹配优先级与可复现性保障**：
-1. 规则按 YAML 声明顺序依次求值；若同时指定 `match_header`、`match_model`、`match_tool`、`match_prompt_contains`，采用逻辑与（AND）匹配。
-2. `ChaosEngine` 维护独立 `random.Random(scenario.seed)` 实例，不污染全局 `random` 状态；调用 `/_chaos/reset` 可将 RNG 重置回初始种子，支持 CI 回归测试 100% 确定性复现。
-
----
-
-## 六、扩展自定义故障注入器
-
-只需继承 `BaseFault` 并在 `registry` 中注册，无需改动代理或调度器代码：
-
-```python
-from chaos_llm.faults.base import BaseFault, FaultMetadata, FaultOutcome
-from chaos_llm.faults.registry import default_registry
-
-class CustomHallucinationFault(BaseFault):
-    metadata = FaultMetadata(
-        fault_type="custom_hallucination",
-        title="自定义业务幻觉",
-        category="semantic",
-        supported_stages=["llm_response"],
-        description="示例自定义故障注入器",
-    )
-
-    def apply_chat_response(self, payload, rule, rng):
-        ...
-        return FaultOutcome(applied=True, payload=payload, summary="...")
-
-default_registry.register(CustomHallucinationFault)
-```
+1. **下游 `stderr` 排空线程**：持续消费子进程 `stderr` 并转发，确保下游即便输出数十 KB 调试日志也不会填满操作系统管道缓冲区导致进程死锁。
+2. **下游 `stdout` 读取线程**：持续解析子进程 JSON-RPC 帧；遇到无 `id` 的服务端通知（`notifications/progress`、`notifications/message` 等）或服务端主动请求时立即原样透传；遇到带 `id` 的响应帧时，从 `pending_requests` 表按 `id` 找回原请求的 `method` 与 `tool_name`，执行 `mcp_response` 混沌规则后回写客户端。
+3. **客户端 `stdin` 主循环**：对客户端 `tools/call` 请求执行 `mcp_request` 混沌规则（如 `tool_arg_drop`），登记 `pending_requests[id]` 后非阻塞发往子进程。

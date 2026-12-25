@@ -1,0 +1,39 @@
+name: ToxiLLM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" openai
+
+      - name: Run full unittest & real OpenAI SDK E2E suite
+        run: python -B -X utf8 -m unittest discover -s tests -v
+
+      - name: Run CLI resilience gate check
+        run: |
+          toxillm list-faults
+          toxillm demo --min-score 95
+          toxillm run-harness --min-score 95
+          toxillm sql-drill --min-score 95
+
+      - name: Verify sdist & wheel packaging
+        run: python -m build

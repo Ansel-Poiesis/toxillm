@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import unittest
 
-from chaos_llm.mcp_chaos import MCPChaosProxy
-from chaos_llm.models import ChaosScenario, FaultRule
-from chaos_llm.scenario import ChaosEngine
+from toxillm.mcp_chaos import MCPChaosProxy
+from toxillm.models import ChaosScenario, FaultRule
+from toxillm.scenario import ChaosEngine
 
 
 class TestMCPChaosProxy(unittest.TestCase):

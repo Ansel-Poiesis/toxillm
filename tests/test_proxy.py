@@ -1,4 +1,4 @@
-"""Integration tests for FastAPI OpenAI-compatible ChaosLLM proxy & control plane."""
+"""Integration tests for FastAPI multi-protocol ToxiLLM proxy & control plane."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from chaos_llm.models import ChaosScenario, FaultRule
-from chaos_llm.proxy import create_app
+from toxillm.models import ChaosScenario, FaultRule
+from toxillm.proxy import create_app
 
 
 class TestChaosProxy(unittest.TestCase):

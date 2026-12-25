@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from chaos_llm.models import ChaosScenario, FaultRule
-from chaos_llm.scenario import ChaosEngine, MatchContext, load_scenario
+from toxillm.models import ChaosScenario, FaultRule
+from toxillm.scenario import ChaosEngine, MatchContext, load_scenario
 
 
 class TestScenarioAndEngine(unittest.TestCase):

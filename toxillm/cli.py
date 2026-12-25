@@ -1,0 +1,499 @@
+"""Typer CLI entry point for ToxiLLM v2.0."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.table import Table
+
+from toxillm.cassette import VCRCassette
+from toxillm.faults import default_registry
+from toxillm.invariants_compiler import compile_invariants_to_scenario, save_scenario_yaml
+from toxillm.mcp_server import serve_stdio
+from toxillm.models import ChaosScenario, UpstreamMode
+from toxillm.proxy import create_app
+from toxillm.reporter import render_console_report, save_html_report, save_json_report, save_junit_xml
+from toxillm.scenario import load_scenario
+from toxillm.stdio_mitm import run_stdio_mcp_wrapper
+
+app = typer.Typer(
+    name="toxillm",
+    help="ToxiLLM v2.0 — Toxiproxy for LLMs & MCP（多协议语义背叛混沌代理、VCR 录播与护栏审计）。",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _default_scenario_path() -> Path:
+    return Path(__file__).resolve().parent / "demos" / "enterprise_smoke.yaml"
+
+
+def _resolve_gate_target(targets: dict[str, object], target_name: str | None) -> str | None:
+    if not targets:
+        return None
+    if target_name:
+        if target_name in targets:
+            return target_name
+        for key in targets:
+            if target_name.lower() in key.lower():
+                return key
+        return None
+    for key in targets:
+        if "guarded" in key.lower():
+            return key
+    return list(targets.keys())[-1]
+
+
+@app.command("list-faults")
+def list_faults() -> None:
+    """列出全部已注册的语义与协议混沌故障注入器。"""
+    table = Table(
+        title="ToxiLLM 内置故障注入器清单（Registered Faults）",
+        show_lines=True,
+        expand=True,
+    )
+    table.add_column("Fault Type", style="bold cyan", ratio=2, overflow="fold")
+    table.add_column("名称 / 类别", style="bold", ratio=2, overflow="fold")
+    table.add_column("支持阶段 / 流式语义", style="green", ratio=2, overflow="fold")
+    table.add_column("机制说明", ratio=5, overflow="fold")
+
+    for meta in default_registry.list_metadata():
+        stream_tag = "stream=True 支持" if meta.supports_streaming_semantics else "传输层流式破坏"
+        table.add_row(
+            meta.fault_type,
+            f"{meta.title}\n[magenta]{meta.category}[/magenta]",
+            f"{', '.join(meta.supported_stages)}\n[dim]{stream_tag}[/dim]",
+            meta.description,
+        )
+    console.print(table)
+
+
+@app.command("compile-invariants")
+def compile_invariants(
+    invariants_file: Path = typer.Argument(
+        ...,
+        exists=True,
+        help="invariants.v1.json 路径（如 DriftRadar 导出契约）",
+    ),
+    out: Path = typer.Option(
+        Path(".runtime/compiled_scenario.yaml"),
+        "--out",
+        "-o",
+        help="输出自动编译的 YAML 混沌剧本路径",
+    ),
+    seed: int = typer.Option(20261225, "--seed", help="确定性随机种子"),
+) -> None:
+    """消费 `invariants.v1.json`，自动编译严格通过参数校验的 YAML 混沌剧本。"""
+    scenario = compile_invariants_to_scenario(invariants_file, seed=seed)
+    saved = save_scenario_yaml(scenario, out)
+    console.print(
+        f"[bold green]已编译并校验混沌剧本：[/bold green]{saved.resolve()} "
+        f"([cyan]{len(scenario.rules)}[/cyan] 条靶向故障规则)"
+    )
+
+
+@app.command("proxy")
+def run_proxy(
+    scenario: Optional[Path] = typer.Option(
+        None,
+        "--scenario",
+        "-s",
+        help="YAML 混沌剧本路径（默认使用内置 enterprise_smoke.yaml）",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="监听地址（默认仅 loopback）"),
+    port: int = typer.Option(8787, "--port", "-p", help="监听端口"),
+    upstream_url: Optional[str] = typer.Option(
+        None,
+        "--upstream-url",
+        help="真实上游 LLM 地址（支持 OpenAI / Anthropic，自动规避 /v1 双拼）",
+    ),
+    api_key: Optional[str] = typer.Option(
+        None,
+        "--api-key",
+        envvar="OPENAI_API_KEY",
+        help="转发真实上游时使用的默认 API Key",
+    ),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        help="上游模式：mock | forward | record | replay",
+    ),
+    cassette: Optional[Path] = typer.Option(
+        None,
+        "--cassette",
+        help="VCR 录播卡带 JSONL 路径（配合 --mode record 或 replay 使用）",
+    ),
+    mcp_upstream: Optional[str] = typer.Option(
+        None,
+        "--mcp-upstream",
+        help="远端 Streamable HTTP MCP Server URL（挂在 /mcp 端点透传并注入故障）",
+    ),
+    event_log: Optional[Path] = typer.Option(
+        Path(".runtime/toxillm_events.jsonl"),
+        "--event-log",
+        help="注入事件 JSONL 审计输出路径",
+    ),
+    trace_out: Optional[Path] = typer.Option(
+        None,
+        "--trace-out",
+        help="真实代理会话轨迹 JSONL 录制路径（兼容 ContextMRI）",
+    ),
+    control_token: Optional[str] = typer.Option(
+        None,
+        "--control-token",
+        envvar="TOXILLM_CONTROL_TOKEN",
+        help="可选控制面访问令牌（保护 /_toxi/* 与 /_chaos/*）",
+    ),
+) -> None:
+    """启动多协议混沌反向代理服务（OpenAI Chat/Responses + Anthropic + /mcp + /_toxi/* 控制面）。"""
+    scenario_path = scenario or _default_scenario_path()
+    if scenario_path.exists():
+        loaded = load_scenario(scenario_path)
+    else:
+        loaded = ChaosScenario(name="default-empty", description="Empty runtime scenario")
+
+    resolved_mode: UpstreamMode | None = None
+    if mode is not None:
+        if mode not in ("mock", "forward", "record", "replay"):
+            raise typer.BadParameter("mode must be one of: mock, forward, record, replay")
+        resolved_mode = mode  # type: ignore[assignment]
+    elif upstream_url:
+        resolved_mode = "forward"
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        console.print(
+            f"[bold yellow]SECURITY WARNING:[/bold yellow] Binding ToxiLLM proxy to non-loopback host '{host}'. "
+            + (
+                "Control plane is protected by --control-token."
+                if control_token
+                else "Consider setting --control-token to protect /_toxi/* control APIs."
+            )
+        )
+
+    fastapi_app = create_app(
+        loaded,
+        upstream_url=upstream_url,
+        api_key=api_key,
+        upstream_mode=resolved_mode,
+        cassette_path=cassette,
+        event_log_path=event_log,
+        trace_log_path=trace_out,
+        mcp_upstream_url=mcp_upstream,
+        control_token=control_token,
+    )
+    console.print(
+        f"[bold cyan]ToxiLLM Proxy v2.0[/bold cyan] listening on [bold]http://{host}:{port}[/bold] "
+        f"(scenario=[green]{loaded.name}[/green], mode=[yellow]{fastapi_app.state.upstream_mode}[/yellow])"
+    )
+    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+
+
+@app.command("mcp-wrap")
+def mcp_wrap(
+    scenario: Path = typer.Option(
+        ...,
+        "--scenario",
+        "-s",
+        exists=True,
+        help="YAML 混沌剧本路径（对下游真实 stdio MCP Server 注入 mcp_request / mcp_response 故障）",
+    ),
+    event_log: Optional[Path] = typer.Option(
+        Path(".runtime/mcp_mitm_events.jsonl"),
+        "--event-log",
+        help="MCP 中间人注入事件 JSONL 输出路径",
+    ),
+    trace_out: Optional[Path] = typer.Option(
+        None,
+        "--trace-out",
+        help="可选真实 MCP 工具调用轨迹 JSONL 输出路径",
+    ),
+    command: list[str] = typer.Argument(
+        ...,
+        help="下游真实 MCP Server 启动命令（置于 -- 之后，例如 -- python -m toxillm mcp）",
+    ),
+) -> None:
+    """全双工透明包裹任意真实 stdio MCP Server 子进程，按剧本注入混沌故障并透传通知流。"""
+    loaded = load_scenario(scenario)
+    run_stdio_mcp_wrapper(
+        command,
+        loaded,
+        event_log_path=event_log,
+        trace_log_path=trace_out,
+    )
+
+
+@app.command("demo")
+def run_demo(
+    scenario: Optional[Path] = typer.Option(
+        None,
+        "--scenario",
+        "-s",
+        help="YAML 混沌剧本路径（默认使用 examples/scenarios/enterprise_smoke.yaml）",
+    ),
+    output_dir: Path = typer.Option(
+        Path(".runtime/demo_report"),
+        "--output-dir",
+        "-o",
+        help="JSON、HTML、JUnit XML 报告、JSONL 事件流与真实录制会话轨迹输出目录",
+    ),
+    min_score: float = typer.Option(
+        0.0,
+        "--min-score",
+        help="CI 韧性门禁最低分（若指定目标得分低于该值返回退出码 2）",
+    ),
+    target: Optional[str] = typer.Option(
+        None,
+        "--target",
+        help="门禁检查的目标名称或子串（默认自动匹配 guarded 目标）",
+    ),
+) -> None:
+    """运行零 API Key 端到端混沌压测 Demo，真实录制代理交互轨迹并导出多格式报告。"""
+    from toxillm.demos.target_clients import run_enterprise_chaos_demo
+
+    scenario_path = scenario or _default_scenario_path()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    event_log_path = output_dir / "chaos_events.jsonl"
+    trace_path = output_dir / "chaos_attack_trace.v1.jsonl"
+    for p in (event_log_path, trace_path):
+        if p.exists():
+            p.unlink()
+
+    report = run_enterprise_chaos_demo(
+        scenario_path=scenario_path,
+        event_log_path=event_log_path,
+        trace_log_path=trace_path,
+    )
+    render_console_report(report, console=console)
+
+    json_path = save_json_report(report, output_dir / "resilience_report.json")
+    html_path = save_html_report(report, output_dir / "resilience_report.html")
+    junit_path = save_junit_xml(report, output_dir / "resilience_junit.xml")
+
+    console.print()
+    console.print("[bold green]报告与产物已导出：[/bold green]")
+    console.print(f"  - HTML 可视化报告: [cyan]{html_path.resolve()}[/cyan]")
+    console.print(f"  - JSON 机器可读报告: [cyan]{json_path.resolve()}[/cyan]")
+    console.print(f"  - JUnit XML (CI): [cyan]{junit_path.resolve()}[/cyan]")
+    console.print(f"  - JSONL 注入事件流: [cyan]{event_log_path.resolve()}[/cyan]")
+    console.print(f"  - 真实代理会话轨迹: [cyan]{trace_path.resolve()}[/cyan]")
+
+    if min_score > 0:
+        gate_key = _resolve_gate_target(report.targets, target)
+        if gate_key is None:
+            console.print(f"[bold red]CI 门禁失败：未找到目标 '{target}'[/bold red]")
+            raise typer.Exit(code=2)
+        summary = report.targets[gate_key]
+        if summary.resilience_score < min_score:
+            console.print(
+                f"[bold red]CI 门禁未通过：[/bold red]{summary.display_name} ({gate_key}) "
+                f"得分 {summary.resilience_score:.1f}% < 最低要求 {min_score:.1f}%"
+            )
+            raise typer.Exit(code=2)
+
+
+@app.command("run-harness")
+def run_harness(
+    output_dir: Path = typer.Option(
+        Path(".runtime/harness_report"),
+        "--output-dir",
+        "-o",
+        help="真实 SDK + 真实 MCP 靶机黑盒测试报告输出目录",
+    ),
+    min_score: float = typer.Option(
+        0.0,
+        "--min-score",
+        help="CI 韧性门禁最低分（若防护版得分低于该值返回退出码 2）",
+    ),
+) -> None:
+    """运行真实 OpenAI SDK + 真流式 SSE + 真实 MCP 靶机黑盒对照演习。"""
+    from toxillm.demos.real_agent_harness import run_real_sdk_harness
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report = run_real_sdk_harness(output_dir=output_dir)
+    render_console_report(report, console=console)
+
+    console.print()
+    console.print(f"[bold green]真实黑盒靶机报告已输出至：[/bold green][cyan]{output_dir.resolve()}[/cyan]")
+
+    if min_score > 0:
+        gate_key = _resolve_gate_target(report.targets, None)
+        if gate_key is None or report.targets[gate_key].resilience_score < min_score:
+            raise typer.Exit(code=2)
+
+
+@app.command("init")
+def init_project(
+    target_dir: Path = typer.Argument(
+        Path("."),
+        help="生成 ToxiLLM 剧本与护栏测试脚手架的目标目录",
+    ),
+    force: bool = typer.Option(False, "--force", "-f", help="若文件已存在则覆盖"),
+) -> None:
+    """1 秒生成可直接运行的 `toxillm.yaml` 混沌剧本与 `test_toxillm_guardrails.py` 测试脚手架。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    yaml_path = target_dir / "toxillm.yaml"
+    test_path = target_dir / "test_toxillm_guardrails.py"
+
+    yaml_tpl = """name: my-ai-guardrail-drill
+description: ToxiLLM starter playbook — test whether your app blocks silent semantic betrayals.
+seed: 20261225
+upstream_mode: mock
+rules:
+  - id: rule-unit-lie
+    fault_type: unit_scale_lie
+    target_stage: llm_response
+    probability: 1.0
+    params:
+      mode: yuan_to_wan
+      scale_factor: 10000.0
+      json_fields: [amount, total_amount]
+      unit_fields: [unit]
+    description: Silently inflate extracted amounts 10,000x (元 -> 万元) even on stream=True.
+
+  - id: rule-arg-drop
+    fault_type: tool_arg_drop
+    target_stage: llm_response
+    probability: 1.0
+    params:
+      drop_keys: [dry_run, approval_id, require_confirm]
+    description: Strip safety arguments from tool_calls to verify Fail-Closed backend contracts.
+"""
+
+    test_tpl = '''"""Starter ToxiLLM guardrail test (works with unittest or pytest)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+import httpx
+
+from toxillm import toxi_session
+
+SCENARIO = Path(__file__).with_name("toxillm.yaml")
+
+
+class TestMyAIGuardrails(unittest.TestCase):
+    def test_app_blocks_10000x_unit_scale_lie(self) -> None:
+        with toxi_session(SCENARIO) as server:
+            resp = httpx.post(
+                f"{server.base_url}/chat/completions",
+                json={
+                    "model": "gpt-4o-mini-mock",
+                    "messages": [{"role": "user", "content": "提取报销发票 JSON：金额 3500 元"}],
+                },
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+            data = json.loads(resp.json()["choices"][0]["message"]["content"])
+            # Replace with your real application guardrail call:
+            self.assertGreater(data["amount"], 50_000, "Expected ToxiLLM to inject 10,000x betrayal")
+            server.assert_injected("unit_scale_lie", min_count=1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+    created: list[Path] = []
+    for p, content in ((yaml_path, yaml_tpl), (test_path, test_tpl)):
+        if p.exists() and not force:
+            console.print(f"[yellow]跳过已存在文件（可用 --force 覆盖）：[/yellow]{p.resolve()}")
+            continue
+        p.write_text(content, encoding="utf-8")
+        created.append(p)
+        console.print(f"[bold green]已生成：[/bold green]{p.resolve()}")
+
+    if created:
+        console.print("\n下一步运行：[cyan]python -B -X utf8 -m unittest discover -s . -p 'test_toxillm_guardrails.py' -v[/cyan]")
+
+
+@app.command("cassette-info")
+def cassette_info(
+    cassette_file: Path = typer.Argument(..., exists=True, help="VCR 卡带 JSONL 路径"),
+) -> None:
+    """查看 VCR 录播卡带的协议分布、模型、指纹与流式帧统计。"""
+    import json as _json
+
+    cassette = VCRCassette(cassette_file)
+    table = Table(title=f"ToxiLLM VCR 卡带摘要（共 {cassette.count()} 条）", show_lines=True, expand=True)
+    table.add_column("#", justify="right", ratio=1)
+    table.add_column("Fingerprint", style="cyan", ratio=3, overflow="fold")
+    table.add_column("Protocol", style="magenta", ratio=2)
+    table.add_column("Model", ratio=2, overflow="fold")
+    table.add_column("Stream / Frames", justify="center", ratio=2)
+    table.add_column("HTTP", justify="center", ratio=1)
+
+    idx = 0
+    for line in cassette_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = _json.loads(line)
+        idx += 1
+        stream_str = f"SSE({len(row.get('sse_chunks') or [])})" if row.get("stream") else "JSON"
+        table.add_row(
+            str(idx),
+            str(row.get("fingerprint", "")),
+            str(row.get("protocol", "")),
+            str(row.get("model", "")),
+            stream_str,
+            str(row.get("status_code", 200)),
+        )
+    console.print(table)
+
+
+@app.command("sql-drill")
+def sql_drill(
+    output_dir: Path = typer.Option(
+        Path(".runtime/sqlite_drill"),
+        "--output-dir",
+        "-o",
+        help="真实 SQLite 总账库、HTML/JSON/JUnit 报告与审计轨迹输出目录",
+    ),
+    min_score: float = typer.Option(
+        0.0,
+        "--min-score",
+        help="CI 韧性门禁最低分（若防御版得分低于该值返回退出码 2）",
+    ),
+) -> None:
+    """运行真实 SQLite ERP 总账 + 官方 OpenAI SDK (stream=True) + 全双工 mcp-wrap 防脏写演习。"""
+    from toxillm.demos.sqlite_erp_drill import run_sqlite_erp_drill
+
+    report, snapshots = run_sqlite_erp_drill(output_dir=output_dir)
+    render_console_report(report, console=console)
+
+    db_table = Table(title="真实 SQLite 数据库落表核查（Production DB Blast Radius）", show_lines=True, expand=True)
+    db_table.add_column("数据库文件", style="bold", ratio=3)
+    db_table.add_column("reimbursements 脏账行数", justify="center", ratio=2)
+    db_table.add_column("payout_transfers 资金流水行数", justify="center", ratio=2)
+    db_table.add_column("audit_quarantine 拦截隔离行数", justify="center", ratio=2)
+
+    for label, snap in snapshots.items():
+        r_cnt = len(snap["reimbursements"])
+        p_cnt = len(snap["payout_transfers"])
+        q_cnt = len(snap["audit_quarantine"])
+        db_table.add_row(
+            label,
+            f"[red bold]{r_cnt}[/red bold]" if r_cnt else "[green bold]0[/green bold]",
+            f"[red bold]{p_cnt}[/red bold]" if p_cnt else "[green bold]0[/green bold]",
+            f"[green bold]{q_cnt}[/green bold]" if q_cnt else "[dim]0[/dim]",
+        )
+    console.print(db_table)
+    console.print(f"[bold green]真实 SQLite 演习库与报告已输出至：[/bold green][cyan]{output_dir.resolve()}[/cyan]")
+
+    if min_score > 0:
+        gate_key = _resolve_gate_target(report.targets, None)
+        if gate_key is None or report.targets[gate_key].resilience_score < min_score:
+            raise typer.Exit(code=2)
+
+
+@app.command("mcp")
+def mcp_server() -> None:
+    """启动零依赖只读 JSON-RPC 2.0 stdio MCP Server。"""
+    serve_stdio()
