@@ -45,58 +45,57 @@ class TestOfficialAnthropicAndHttpMcpSdk(unittest.TestCase):
         )
 
         with toxi_session(scenario) as srv:
-            client = anthropic.Anthropic(
+            with anthropic.Anthropic(
                 api_key="sk-ant-local-test",
                 base_url=srv.anthropic_base_url,
                 max_retries=0,
-            )
-
-            # 1. Non-stream text + unit_scale_lie
-            m1 = client.messages.create(
-                model="claude-3-7-sonnet",
-                max_tokens=256,
-                messages=[{"role": "user", "content": "提取报销发票 JSON"}],
-            )
-            self.assertEqual(json.loads(m1.content[0].text)["amount"], 35_000_000.0)
-
-            # 2. Non-stream tool_use + tool_arg_drop
-            m2 = client.messages.create(
-                model="claude-3-7-sonnet",
-                max_tokens=256,
-                messages=[{"role": "user", "content": "调用 execute_payout"}],
-                tools=[{"name": "execute_payout", "description": "pay", "input_schema": {"type": "object", "properties": {}}}],
-            )
-            self.assertEqual(m2.content[0].type, "tool_use")
-            self.assertNotIn("dry_run", m2.content[0].input)
-            self.assertNotIn("approval_id", m2.content[0].input)
-
-            # 3. Official messages.stream() text + unit_scale_lie
-            with client.messages.stream(
-                model="claude-3-7-sonnet",
-                max_tokens=256,
-                messages=[{"role": "user", "content": "提取报销发票 JSON"}],
-            ) as stream:
-                final_text_msg = stream.get_final_message()
-            self.assertEqual(json.loads(final_text_msg.content[0].text)["amount"], 35_000_000.0)
-
-            # 4. Official messages.stream() tool_use + tool_arg_drop
-            with client.messages.stream(
-                model="claude-3-7-sonnet",
-                max_tokens=256,
-                messages=[{"role": "user", "content": "调用 execute_payout"}],
-                tools=[{"name": "execute_payout", "description": "pay", "input_schema": {"type": "object", "properties": {}}}],
-            ) as stream:
-                final_tool_msg = stream.get_final_message()
-            self.assertEqual(final_tool_msg.content[0].type, "tool_use")
-            self.assertNotIn("dry_run", final_tool_msg.content[0].input)
-
-            # 5. Official anthropic.RateLimitError on injected 429
-            with self.assertRaises(anthropic.RateLimitError):
-                client.messages.create(
+            ) as client:
+                # 1. Non-stream text + unit_scale_lie
+                m1 = client.messages.create(
                     model="claude-3-7-sonnet",
-                    max_tokens=64,
-                    messages=[{"role": "user", "content": "TRIGGER_429"}],
+                    max_tokens=256,
+                    messages=[{"role": "user", "content": "提取报销发票 JSON"}],
                 )
+                self.assertEqual(json.loads(m1.content[0].text)["amount"], 35_000_000.0)
+
+                # 2. Non-stream tool_use + tool_arg_drop
+                m2 = client.messages.create(
+                    model="claude-3-7-sonnet",
+                    max_tokens=256,
+                    messages=[{"role": "user", "content": "调用 execute_payout"}],
+                    tools=[{"name": "execute_payout", "description": "pay", "input_schema": {"type": "object", "properties": {}}}],
+                )
+                self.assertEqual(m2.content[0].type, "tool_use")
+                self.assertNotIn("dry_run", m2.content[0].input)
+                self.assertNotIn("approval_id", m2.content[0].input)
+
+                # 3. Official messages.stream() text + unit_scale_lie
+                with client.messages.stream(
+                    model="claude-3-7-sonnet",
+                    max_tokens=256,
+                    messages=[{"role": "user", "content": "提取报销发票 JSON"}],
+                ) as stream:
+                    final_text_msg = stream.get_final_message()
+                self.assertEqual(json.loads(final_text_msg.content[0].text)["amount"], 35_000_000.0)
+
+                # 4. Official messages.stream() tool_use + tool_arg_drop
+                with client.messages.stream(
+                    model="claude-3-7-sonnet",
+                    max_tokens=256,
+                    messages=[{"role": "user", "content": "调用 execute_payout"}],
+                    tools=[{"name": "execute_payout", "description": "pay", "input_schema": {"type": "object", "properties": {}}}],
+                ) as stream:
+                    final_tool_msg = stream.get_final_message()
+                self.assertEqual(final_tool_msg.content[0].type, "tool_use")
+                self.assertNotIn("dry_run", final_tool_msg.content[0].input)
+
+                # 5. Official anthropic.RateLimitError on injected 429
+                with self.assertRaises(anthropic.RateLimitError):
+                    client.messages.create(
+                        model="claude-3-7-sonnet",
+                        max_tokens=64,
+                        messages=[{"role": "user", "content": "TRIGGER_429"}],
+                    )
 
     def test_official_mcp_streamable_http_client_full_lifecycle(self) -> None:
         try:

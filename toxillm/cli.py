@@ -1,38 +1,23 @@
-"""Typer CLI entry point for ToxiLLM v2.0."""
+"""Typer CLI entry point for ToxiLLM v2.1 (lazy-imported subcommands for fast startup)."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
-import uvicorn
-from rich.console import Console
-from rich.table import Table
-
-from toxillm.cassette import VCRCassette
-from toxillm.faults import default_registry
-from toxillm.invariants_compiler import compile_invariants_to_scenario, save_scenario_yaml
-from toxillm.mcp_server import serve_stdio
-from toxillm.models import ChaosScenario, ResilienceReport, UpstreamMode
-from toxillm.proxy import create_app
-from toxillm.reporter import (
-    diff_reports,
-    render_console_report,
-    render_diff_report,
-    save_html_report,
-    save_json_report,
-    save_junit_xml,
-)
-from toxillm.scenario import load_scenario
-from toxillm.stdio_mitm import run_stdio_mcp_wrapper
 
 app = typer.Typer(
     name="toxillm",
-    help="ToxiLLM v2.0 — Toxiproxy for LLMs & MCP（多协议语义背叛混沌代理、VCR 录播与护栏审计）。",
+    help="ToxiLLM v2.1 — Toxiproxy for LLMs & MCP（多协议语义背叛混沌代理、VCR 录播与护栏审计）。",
     no_args_is_help=True,
 )
-console = Console()
+
+
+def _console() -> Any:
+    from rich.console import Console
+
+    return Console()
 
 
 def _default_scenario_path() -> Path:
@@ -55,24 +40,41 @@ def _resolve_gate_target(targets: dict[str, object], target_name: str | None) ->
     return list(targets.keys())[-1]
 
 
+def _format_rule_schedule(rule: Any) -> str:
+    parts: list[str] = []
+    if getattr(rule, "on_calls", None):
+        parts.append(f"on={rule.on_calls}")
+    if getattr(rule, "after_calls", None) is not None:
+        parts.append(f"after>{rule.after_calls}")
+    if getattr(rule, "max_triggers", None) is not None:
+        parts.append(f"max={rule.max_triggers}")
+    return ", ".join(parts) if parts else "every"
+
+
 @app.command("list-faults")
 def list_faults() -> None:
-    """列出全部已注册的语义与协议混沌故障注入器。"""
+    """列出全部已注册的语义与协议混沌故障注入器（含第三方 entry_points 插件）。"""
+    from rich.table import Table
+
+    from toxillm.faults import default_registry
+
+    console = _console()
     table = Table(
-        title="ToxiLLM 内置故障注入器清单（Registered Faults）",
+        title="ToxiLLM 已注册故障注入器清单（Registered Faults）",
         show_lines=True,
         expand=True,
     )
     table.add_column("Fault Type", style="bold cyan", ratio=2, overflow="fold")
-    table.add_column("名称 / 类别", style="bold", ratio=2, overflow="fold")
+    table.add_column("名称 / 来源", style="bold", ratio=2, overflow="fold")
     table.add_column("支持阶段 / 流式语义", style="green", ratio=2, overflow="fold")
     table.add_column("机制说明", ratio=5, overflow="fold")
 
     for meta in default_registry.list_metadata():
         stream_tag = "stream=True 支持" if meta.supports_streaming_semantics else "传输层流式破坏"
+        source = default_registry.get_source(meta.fault_type)
         table.add_row(
             meta.fault_type,
-            f"{meta.title}\n[magenta]{meta.category}[/magenta]",
+            f"{meta.title}\n[magenta]{meta.category}[/magenta] [dim]({source})[/dim]",
             f"{', '.join(meta.supported_stages)}\n[dim]{stream_tag}[/dim]",
             meta.description,
         )
@@ -95,6 +97,9 @@ def compile_invariants(
     seed: int = typer.Option(20261225, "--seed", help="确定性随机种子"),
 ) -> None:
     """消费 `invariants.v1.json`，自动编译严格通过参数校验的 YAML 混沌剧本。"""
+    from toxillm.invariants_compiler import compile_invariants_to_scenario, save_scenario_yaml
+
+    console = _console()
     scenario = compile_invariants_to_scenario(invariants_file, seed=seed)
     saved = save_scenario_yaml(scenario, out)
     console.print(
@@ -155,8 +160,27 @@ def run_proxy(
         envvar="TOXILLM_CONTROL_TOKEN",
         help="可选控制面访问令牌（保护 /_toxi/* 与 /_chaos/*）",
     ),
+    upstream_timeout: float = typer.Option(
+        300.0,
+        "--upstream-timeout",
+        envvar="TOXILLM_UPSTREAM_TIMEOUT",
+        help="上游 LLM / MCP 读取超时（秒，默认 300s 以兼容慢推理模型）",
+    ),
+    max_events: int = typer.Option(
+        10_000,
+        "--max-events",
+        envvar="TOXILLM_MAX_EVENTS",
+        help="内存中保留的最大事件环形缓冲条数（默认 10000，防长跑 OOM）",
+    ),
 ) -> None:
-    """启动多协议混沌反向代理服务（OpenAI Chat/Responses + Anthropic + /mcp + /_toxi/* 控制面）。"""
+    """启动多协议混沌反向代理服务（OpenAI Chat/Responses + Anthropic + /mcp + /_toxi/ui）。"""
+    import uvicorn
+
+    from toxillm.models import ChaosScenario, UpstreamMode
+    from toxillm.proxy import create_app
+    from toxillm.scenario import load_scenario
+
+    console = _console()
     scenario_path = scenario or _default_scenario_path()
     if scenario_path.exists():
         loaded = load_scenario(scenario_path)
@@ -191,10 +215,14 @@ def run_proxy(
         trace_log_path=trace_out,
         mcp_upstream_url=mcp_upstream,
         control_token=control_token,
+        upstream_timeout=upstream_timeout,
+        max_events=max_events,
     )
     console.print(
-        f"[bold cyan]ToxiLLM Proxy v2.0[/bold cyan] listening on [bold]http://{host}:{port}[/bold] "
-        f"(scenario=[green]{loaded.name}[/green], mode=[yellow]{fastapi_app.state.upstream_mode}[/yellow])"
+        f"[bold cyan]ToxiLLM Proxy v2.1[/bold cyan] listening on [bold]http://{host}:{port}[/bold] "
+        f"(scenario=[green]{loaded.name}[/green], mode=[yellow]{fastapi_app.state.upstream_mode}[/yellow], "
+        f"timeout={upstream_timeout:.0f}s)\n"
+        f"  Live Observer UI: [cyan]http://{host}:{port}/_toxi/ui[/cyan]"
     )
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
@@ -224,6 +252,9 @@ def mcp_wrap(
     ),
 ) -> None:
     """全双工透明包裹任意真实 stdio MCP Server 子进程，按剧本注入混沌故障并透传通知流。"""
+    from toxillm.scenario import load_scenario
+    from toxillm.stdio_mitm import run_stdio_mcp_wrapper
+
     loaded = load_scenario(scenario)
     run_stdio_mcp_wrapper(
         command,
@@ -239,7 +270,7 @@ def run_demo(
         None,
         "--scenario",
         "-s",
-        help="YAML 混沌剧本路径（默认使用 examples/scenarios/enterprise_smoke.yaml）",
+        help="YAML 混沌剧本路径（默认使用内置 enterprise_smoke.yaml）",
     ),
     output_dir: Path = typer.Option(
         Path(".runtime/demo_report"),
@@ -260,7 +291,14 @@ def run_demo(
 ) -> None:
     """运行零 API Key 端到端混沌压测 Demo，真实录制代理交互轨迹并导出多格式报告。"""
     from toxillm.demos.target_clients import run_enterprise_chaos_demo
+    from toxillm.reporter import (
+        render_console_report,
+        save_html_report,
+        save_json_report,
+        save_junit_xml,
+    )
 
+    console = _console()
     scenario_path = scenario or _default_scenario_path()
     output_dir.mkdir(parents=True, exist_ok=True)
     event_log_path = output_dir / "chaos_events.jsonl"
@@ -318,7 +356,9 @@ def run_harness(
 ) -> None:
     """运行真实 OpenAI SDK + 真流式 SSE + 真实 MCP 靶机黑盒对照演习。"""
     from toxillm.demos.real_agent_harness import run_real_sdk_harness
+    from toxillm.reporter import render_console_report
 
+    console = _console()
     output_dir.mkdir(parents=True, exist_ok=True)
     report = run_real_sdk_harness(output_dir=output_dir)
     render_console_report(report, console=console)
@@ -341,6 +381,7 @@ def init_project(
     force: bool = typer.Option(False, "--force", "-f", help="若文件已存在则覆盖"),
 ) -> None:
     """1 秒生成可直接运行的 `toxillm.yaml` 混沌剧本与 `test_toxillm_guardrails.py` 测试脚手架。"""
+    console = _console()
     target_dir.mkdir(parents=True, exist_ok=True)
     yaml_path = target_dir / "toxillm.yaml"
     test_path = target_dir / "test_toxillm_guardrails.py"
@@ -423,12 +464,30 @@ if __name__ == "__main__":
 @app.command("cassette-info")
 def cassette_info(
     cassette_file: Path = typer.Argument(..., exists=True, help="VCR 卡带 JSONL 路径"),
+    compact: bool = typer.Option(
+        False,
+        "--compact",
+        help="执行原子压缩重写（清理尾部截断残行并按指纹规整 JSONL）",
+    ),
 ) -> None:
-    """查看 VCR 录播卡带的协议分布、模型、指纹与流式帧统计。"""
-    import json as _json
+    """查看 VCR 录播卡带的协议分布、模型、指纹与流式帧统计（可选原子压缩）。"""
+    from rich.table import Table
 
+    from toxillm.cassette import VCRCassette
+
+    console = _console()
     cassette = VCRCassette(cassette_file)
-    table = Table(title=f"ToxiLLM VCR 卡带摘要（共 {cassette.count()} 条）", show_lines=True, expand=True)
+    recovered = cassette.recovered_truncated_lines
+    if compact:
+        kept = cassette.compact()
+        console.print(f"[bold green]已执行原子压缩：[/bold green]保留 {kept} 条有效录播记录。")
+    elif recovered:
+        console.print(
+            f"[bold yellow]提示：[/bold yellow]已自动忽略 {recovered} 条尾部截断残行（可用 --compact 清理重写）。"
+        )
+
+    rows = cassette.summary_rows()
+    table = Table(title=f"ToxiLLM VCR 卡带摘要（共 {len(rows)} 条）", show_lines=True, expand=True)
     table.add_column("#", justify="right", ratio=1)
     table.add_column("Fingerprint", style="cyan", ratio=3, overflow="fold")
     table.add_column("Protocol", style="magenta", ratio=2)
@@ -436,14 +495,8 @@ def cassette_info(
     table.add_column("Stream / Frames", justify="center", ratio=2)
     table.add_column("HTTP", justify="center", ratio=1)
 
-    idx = 0
-    for line in cassette_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        row = _json.loads(line)
-        idx += 1
-        stream_str = f"SSE({len(row.get('sse_chunks') or [])})" if row.get("stream") else "JSON"
+    for idx, row in enumerate(rows, start=1):
+        stream_str = f"SSE({row['frames']})" if row.get("stream") else "JSON"
         table.add_row(
             str(idx),
             str(row.get("fingerprint", "")),
@@ -470,8 +523,12 @@ def sql_drill(
     ),
 ) -> None:
     """运行真实 SQLite ERP 总账 + 官方 OpenAI SDK (stream=True) + 全双工 mcp-wrap 防脏写演习。"""
-    from toxillm.demos.sqlite_erp_drill import run_sqlite_erp_drill
+    from rich.table import Table
 
+    from toxillm.demos.sqlite_erp_drill import run_sqlite_erp_drill
+    from toxillm.reporter import render_console_report
+
+    console = _console()
     report, snapshots = run_sqlite_erp_drill(output_dir=output_dir)
     render_console_report(report, console=console)
 
@@ -505,6 +562,11 @@ def validate_cmd(
     scenario: Path = typer.Argument(..., exists=True, help="待静态强校验的 YAML 混沌剧本路径"),
 ) -> None:
     """静态校验 YAML 混沌剧本（检查故障类型与 Pydantic 强类型参数，非法返回退出码 1）。"""
+    from rich.table import Table
+
+    from toxillm.scenario import load_scenario
+
+    console = _console()
     try:
         loaded = load_scenario(scenario)
     except Exception as exc:  # noqa: BLE001
@@ -515,10 +577,18 @@ def validate_cmd(
     table.add_column("Rule ID", style="bold cyan", ratio=3, overflow="fold")
     table.add_column("Fault Type", style="magenta", ratio=2)
     table.add_column("Stage", style="green", ratio=2)
+    table.add_column("Schedule", style="yellow", ratio=2)
     table.add_column("Prob", justify="right", ratio=1)
     table.add_column("Enabled", justify="center", ratio=1)
     for r in loaded.rules:
-        table.add_row(r.id, r.fault_type, r.target_stage, f"{r.probability:.2f}", "ON" if r.enabled else "OFF")
+        table.add_row(
+            r.id,
+            r.fault_type,
+            r.target_stage,
+            _format_rule_schedule(r),
+            f"{r.probability:.2f}",
+            "ON" if r.enabled else "OFF",
+        )
     console.print(table)
 
 
@@ -536,6 +606,10 @@ def diff_reports_cmd(
     """对比两份韧性审计报告 JSON，识别护栏修复项与退化回归项。"""
     import json as _json
 
+    from toxillm.models import ResilienceReport
+    from toxillm.reporter import diff_reports, render_diff_report
+
+    console = _console()
     b_rep = ResilienceReport.model_validate(_json.loads(before_json.read_text(encoding="utf-8")))
     a_rep = ResilienceReport.model_validate(_json.loads(after_json.read_text(encoding="utf-8")))
     diff = diff_reports(b_rep, a_rep, target_name=target)
@@ -553,4 +627,6 @@ def diff_reports_cmd(
 @app.command("mcp")
 def mcp_server() -> None:
     """启动零依赖只读 JSON-RPC 2.0 stdio MCP Server。"""
+    from toxillm.mcp_server import serve_stdio
+
     serve_stdio()

@@ -1,14 +1,17 @@
-"""Offline VCR Cassette recorder/replayer for zero-cost deterministic CI chaos runs."""
+"""Offline VCR Cassette recorder/replayer with O(1) append persistence, crash recovery, and atomic compaction."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("toxillm.cassette")
 
 
 def compute_request_fingerprint(
@@ -33,48 +36,83 @@ def compute_request_fingerprint(
 
 
 class VCRCassette:
-    """Thread-safe JSONL cassette supporting record & deterministic replay with atomic persistence."""
+    """Thread-safe JSONL cassette with O(1) append writes, truncated-tail recovery, and atomic compact."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, fsync_each: bool = False) -> None:
         self.path = Path(path)
+        self.fsync_each = bool(fsync_each)
         self._lock = threading.RLock()
         self._entries: dict[str, list[dict[str, Any]]] = {}
         self._cursors: dict[str, int] = {}
+        self.recovered_truncated_lines: int = 0
         if self.path.is_file():
             self._load()
 
     def _load(self) -> None:
         self._entries.clear()
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
+        self.recovered_truncated_lines = 0
+        raw_lines = [
+            line.strip()
+            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        total = len(raw_lines)
+        for idx, line in enumerate(raw_lines):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                if idx == total - 1:
+                    self.recovered_truncated_lines += 1
+                    logger.warning(
+                        "Recovered truncated trailing JSONL line in cassette %s; run compact() to clean up.",
+                        self.path,
+                    )
+                    break
+                raise
+            if not isinstance(row, dict) or "fingerprint" not in row:
+                if idx == total - 1:
+                    self.recovered_truncated_lines += 1
+                    logger.warning("Skipped incomplete trailing cassette entry in %s.", self.path)
+                    break
+                raise ValueError(f"Invalid cassette record at line {idx + 1} in {self.path}")
             fp = str(row["fingerprint"])
             self._entries.setdefault(fp, []).append(row)
 
-    def _atomic_save(self) -> None:
-        """Persist full cassette via same-directory tmp + fsync + os.replace."""
+    def _append_line(self, entry: dict[str, Any]) -> None:
+        """Append a single JSONL line in O(1) without rewriting earlier records."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[str] = []
-        for items in self._entries.values():
-            for row in items:
-                lines.append(json.dumps(row, ensure_ascii=False))
-        payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-
-        fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent), prefix=".cassette_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-                fh.flush()
+        payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.path.open("ab") as fh:
+            fh.write(payload)
+            fh.flush()
+            if self.fsync_each:
                 os.fsync(fh.fileno())
-            os.replace(tmp_name, self.path)
-        except Exception:
+
+    def compact(self) -> int:
+        """Atomically rewrite the cassette via same-directory tmp + fsync + os.replace."""
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lines: list[str] = []
+            for items in self._entries.values():
+                for row in items:
+                    lines.append(json.dumps(row, ensure_ascii=False))
+            payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+            fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent), prefix=".cassette_", suffix=".tmp")
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, self.path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            self.recovered_truncated_lines = 0
+            return len(lines)
 
     def record(
         self,
@@ -98,7 +136,7 @@ class VCRCassette:
         }
         with self._lock:
             self._entries.setdefault(fingerprint, []).append(entry)
-            self._atomic_save()
+            self._append_line(entry)
         return entry
 
     def replay(self, fingerprint: str) -> dict[str, Any] | None:

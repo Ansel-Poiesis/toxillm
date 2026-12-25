@@ -57,7 +57,7 @@ class MCPChaosProxy:
                 "result": {
                     "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "toxillm-mcp", "version": "2.0.0"},
+                    "serverInfo": {"name": "toxillm-mcp", "version": "2.1.0"},
                 },
             }
 
@@ -141,7 +141,7 @@ class MCPChaosProxy:
                 prompt_text=json.dumps(params, ensure_ascii=False),
             )
             for rule in self.engine.select_rules(req_ctx):
-                fault = self.engine.registry.create(rule.fault_type)
+                fault = self.engine.registry.get_instance(rule.fault_type)
                 outcome = fault.apply_mcp_request(mutated, rule, self.engine.rng)
                 if outcome.applied and outcome.payload is not None:
                     mutated = outcome.payload
@@ -191,7 +191,7 @@ class MCPChaosProxy:
                 prompt_text=json.dumps(mutated, ensure_ascii=False),
             )
             for rule in self.engine.select_rules(resp_ctx):
-                fault = self.engine.registry.create(rule.fault_type)
+                fault = self.engine.registry.get_instance(rule.fault_type)
                 outcome = fault.apply_mcp_response(mutated, rule, self.engine.rng)
                 if outcome.applied and outcome.payload is not None:
                     mutated = outcome.payload

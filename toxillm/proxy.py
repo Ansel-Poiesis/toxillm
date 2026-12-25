@@ -13,12 +13,12 @@ from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from toxillm.cassette import VCRCassette, compute_request_fingerprint
 from toxillm.faults import FaultRegistry, default_registry
 from toxillm.mcp_chaos import MCPChaosProxy
-from toxillm.models import ChannelType, ChaosScenario, FaultRule, InjectionEvent, UpstreamMode
+from toxillm.models import ChannelType, ChaosScenario, FaultRule, InjectionEvent, RulePatch, UpstreamMode
 from toxillm.protocols import (
     anthropic_sse_to_normalized_chat,
     anthropic_to_normalized_chat,
@@ -40,7 +40,7 @@ from toxillm.trace_recorder import ToxiTraceRecorder
 
 logger = logging.getLogger("toxillm.proxy")
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 _ENDPOINT_PATHS = {
     "openai_chat": "/v1/chat/completions",
@@ -150,6 +150,8 @@ def create_app(
     trace_log_path: str | Path | None = None,
     mcp_upstream_url: str | None = None,
     control_token: str | None = None,
+    upstream_timeout: float = 300.0,
+    max_events: int = 10_000,
     registry: FaultRegistry | None = None,
     engine: ChaosEngine | None = None,
     mcp_proxy: MCPChaosProxy | None = None,
@@ -161,6 +163,7 @@ def create_app(
         scenario,
         registry=reg,
         event_log_path=event_log_path,
+        max_events=max_events,
     )
     tracer = ToxiTraceRecorder(trace_log_path) if trace_log_path else None
     cassette = VCRCassette(cassette_path) if cassette_path else None
@@ -168,15 +171,25 @@ def create_app(
         "forward" if (upstream_url and chaos_engine.scenario.upstream_mode == "mock") else chaos_engine.scenario.upstream_mode
     )
     active_mcp_proxy = mcp_proxy or MCPChaosProxy(chaos_engine, trace_recorder=tracer, channel="mcp_http")
+    effective_timeout = max(1.0, float(upstream_timeout))
+
+    def _build_timeout() -> httpx.Timeout:
+        return httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout))
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(60.0, connect=10.0)}
+        client_kwargs: dict[str, Any] = {"timeout": _build_timeout()}
         if http_transport is not None:
             client_kwargs["transport"] = http_transport
         async with httpx.AsyncClient(**client_kwargs) as shared_client:
             application.state.http_client = shared_client
-            yield
+            try:
+                yield
+            finally:
+                current = application.state.http_client
+                if current is not None and current is not shared_client and not current.is_closed:
+                    await current.aclose()
+                application.state.http_client = None
 
     app = FastAPI(
         title="ToxiLLM Proxy",
@@ -188,6 +201,7 @@ def create_app(
     app.state.upstream_url = upstream_url.rstrip("/") if upstream_url else None
     app.state.api_key = api_key
     app.state.upstream_mode = effective_mode
+    app.state.upstream_timeout = effective_timeout
     app.state.cassette = cassette
     app.state.tracer = tracer
     app.state.mcp_proxy = active_mcp_proxy
@@ -199,7 +213,7 @@ def create_app(
         client = app.state.http_client
         if client is not None and not client.is_closed:
             return client
-        client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(60.0, connect=10.0)}
+        client_kwargs: dict[str, Any] = {"timeout": _build_timeout()}
         if http_transport is not None:
             client_kwargs["transport"] = http_transport
         client = httpx.AsyncClient(**client_kwargs)
@@ -208,13 +222,17 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
+        retained = len(chaos_engine.list_events())
         return {
             "status": "ok",
             "version": __version__,
             "scenario": chaos_engine.scenario.name,
             "upstream_mode": app.state.upstream_mode,
+            "upstream_timeout": app.state.upstream_timeout,
             "active_rules": sum(1 for r in chaos_engine.scenario.rules if r.enabled),
-            "total_events": len(chaos_engine.list_events()),
+            "total_events": chaos_engine.total_events_recorded,
+            "retained_events": retained,
+            "max_events": chaos_engine.max_events,
             "cassette_entries": app.state.cassette.count() if app.state.cassette else 0,
         }
 
@@ -249,7 +267,13 @@ def create_app(
 
     async def _ctrl_scenario(request: Request) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
-        return chaos_engine.scenario.model_dump(mode="json")
+        payload = chaos_engine.scenario.model_dump(mode="json")
+        payload["runtime_upstream_mode"] = app.state.upstream_mode
+        payload["upstream_timeout"] = app.state.upstream_timeout
+        payload["rule_stats"] = chaos_engine.rule_stats()
+        payload["total_events_recorded"] = chaos_engine.total_events_recorded
+        payload["max_events"] = chaos_engine.max_events
+        return payload
 
     async def _ctrl_events(
         request: Request,
@@ -258,7 +282,12 @@ def create_app(
     ) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
         events = chaos_engine.list_events(fault_type=fault_type, limit=limit)
-        return {"count": len(events), "events": [e.model_dump(mode="json") for e in events]}
+        return {
+            "count": len(events),
+            "total_recorded": chaos_engine.total_events_recorded,
+            "max_events": chaos_engine.max_events,
+            "events": [e.model_dump(mode="json") for e in events],
+        }
 
     async def _ctrl_upsert_rule(request: Request, rule: FaultRule) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
@@ -267,6 +296,17 @@ def create_app(
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "ok", "rule": saved.model_dump(mode="json")}
+
+    async def _ctrl_patch_rule(request: Request, rule_id: str, patch: RulePatch) -> dict[str, Any]:
+        _check_control_auth(request, app.state.control_token)
+        updated = chaos_engine.set_rule_state(
+            rule_id,
+            enabled=patch.enabled,
+            probability=patch.probability,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Rule not found: {rule_id}")
+        return {"status": "ok", "rule": updated.model_dump(mode="json")}
 
     async def _ctrl_delete_rule(request: Request, rule_id: str) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
@@ -277,14 +317,14 @@ def create_app(
 
     async def _ctrl_reset(request: Request, seed: int | None = Query(default=None)) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
-        chaos_engine.reset(seed=seed, clear_events=True)
+        chaos_engine.reset(seed=seed, clear_events=True, reset_counters=True)
         if app.state.cassette is not None:
             app.state.cassette.reset_cursors()
         return {"status": "ok", "seed": chaos_engine.scenario.seed}
 
     async def _ctrl_clear_events(request: Request) -> dict[str, Any]:
         _check_control_auth(request, app.state.control_token)
-        chaos_engine.reset(seed=chaos_engine.scenario.seed, clear_events=True)
+        chaos_engine.reset(seed=chaos_engine.scenario.seed, clear_events=True, reset_counters=False)
         return {"status": "ok", "count": 0}
 
     async def _ctrl_cassette(request: Request) -> dict[str, Any]:
@@ -295,15 +335,28 @@ def create_app(
             "configured": True,
             "path": str(app.state.cassette.path),
             "count": app.state.cassette.count(),
+            "recovered_truncated_lines": app.state.cassette.recovered_truncated_lines,
             "entries": app.state.cassette.summary_rows(),
         }
 
+    async def _ctrl_live_ui() -> HTMLResponse:
+        from toxillm.ui import render_live_observer_html
+
+        return HTMLResponse(
+            content=render_live_observer_html(
+                version=__version__,
+                auth_required=bool(app.state.control_token),
+            )
+        )
+
     for prefix in ("/_toxi", "/_chaos"):
+        app.add_api_route(f"{prefix}/ui", _ctrl_live_ui, methods=["GET"])
         app.add_api_route(f"{prefix}/scenario", _ctrl_scenario, methods=["GET"])
         app.add_api_route(f"{prefix}/events", _ctrl_events, methods=["GET"])
         app.add_api_route(f"{prefix}/events", _ctrl_clear_events, methods=["DELETE"])
         app.add_api_route(f"{prefix}/cassette", _ctrl_cassette, methods=["GET"])
         app.add_api_route(f"{prefix}/rules", _ctrl_upsert_rule, methods=["POST"])
+        app.add_api_route(f"{prefix}/rules/{{rule_id}}", _ctrl_patch_rule, methods=["PATCH"])
         app.add_api_route(f"{prefix}/rules/{{rule_id}}", _ctrl_delete_rule, methods=["DELETE"])
         app.add_api_route(f"{prefix}/reset", _ctrl_reset, methods=["POST"])
 
@@ -503,7 +556,7 @@ def create_app(
 
         # Step 1: HTTP transport pre-check (429 / 503 / non-streaming latency)
         for rule in matched_rules:
-            fault = chaos_engine.registry.create(rule.fault_type)
+            fault = chaos_engine.registry.get_instance(rule.fault_type)
             outcome = fault.apply_http_transport(body, rule, chaos_engine.rng)
             if not outcome.applied:
                 continue
@@ -687,7 +740,11 @@ def create_app(
                         include_semantic_response_rules=True,
                     )
                     seen_ids = {r.id for r in semantic_rules}
-                    for rule in chaos_engine.select_rules(extra_ctx):
+                    for rule in chaos_engine.select_rules(
+                        extra_ctx,
+                        exclude_rule_ids=seen_ids,
+                        only_tool_rules=True,
+                    ):
                         if (
                             rule.id not in seen_ids
                             and chaos_engine.registry.get_class(rule.fault_type).metadata.supports_streaming_semantics
@@ -697,7 +754,7 @@ def create_app(
             semantic_mutated = False
             if semantic_rules and normalized_chat is not None:
                 for rule in semantic_rules:
-                    fault = chaos_engine.registry.create(rule.fault_type)
+                    fault = chaos_engine.registry.get_instance(rule.fault_type)
                     outcome = fault.apply_chat_response(normalized_chat, rule, chaos_engine.rng)
                     if outcome.applied and outcome.payload is not None:
                         normalized_chat = outcome.payload
@@ -724,7 +781,7 @@ def create_app(
             stream_delay_ms = 0
             chunk_delay_ms = 0
             for rule in stream_transport_rules:
-                fault = chaos_engine.registry.create(rule.fault_type)
+                fault = chaos_engine.registry.get_instance(rule.fault_type)
                 outcome = fault.apply_sse_stream(sse_chunks, rule, chaos_engine.rng)
                 if outcome.applied and outcome.sse_chunks is not None:
                     sse_chunks = outcome.sse_chunks
@@ -797,13 +854,17 @@ def create_app(
                 prompt_text=prompt_text,
             )
             seen_ids = {r.id for r in matched_rules}
-            for rule in chaos_engine.select_rules(extra_ctx):
+            for rule in chaos_engine.select_rules(
+                extra_ctx,
+                exclude_rule_ids=seen_ids,
+                only_tool_rules=True,
+            ):
                 if rule.id not in seen_ids:
                     matched_rules.append(rule)
 
         mutated = False
         for rule in matched_rules:
-            fault = chaos_engine.registry.create(rule.fault_type)
+            fault = chaos_engine.registry.get_instance(rule.fault_type)
             outcome = fault.apply_chat_response(normalized, rule, chaos_engine.rng)
             if outcome.applied and outcome.payload is not None:
                 normalized = outcome.payload

@@ -13,7 +13,7 @@ from toxillm.invariants_compiler import compile_invariants_to_scenario
 from toxillm.models import FaultRule
 
 SERVER_NAME = "toxillm"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -149,6 +149,7 @@ class ChaosLLMMCPServer:
                         "fault_type": m.fault_type,
                         "title": m.title,
                         "category": m.category,
+                        "source": default_registry.get_source(m.fault_type),
                         "stages": list(m.supported_stages),
                         "streaming_semantics": m.supports_streaming_semantics,
                         "description": m.description,

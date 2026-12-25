@@ -1,4 +1,4 @@
-"""YAML scenario parser, strict rule parameter validator, and deterministic chaos scheduler."""
+"""YAML scenario parser, strict rule parameter validator, and stateful deterministic chaos scheduler."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import random
 import re
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ import yaml
 
 from toxillm.faults import FaultRegistry, default_registry
 from toxillm.models import ChaosScenario, FaultRule, InjectionEvent, TargetStage
+
+DEFAULT_MAX_EVENTS = 10_000
 
 
 @dataclass(frozen=True)
@@ -85,7 +88,7 @@ def _stage_matches(
         fault_cls = registry.get_class(rule.fault_type)
         if fault_cls.metadata.supports_streaming_semantics:
             return True
-    # Allow http_error transport rules configured on llm_response to fire on stream pre-check too
+    # Allow http_error/latency transport rules configured on llm_response to fire on stream pre-check too
     if (
         ctx.stage == "llm_stream"
         and rule.target_stage == "llm_response"
@@ -102,7 +105,7 @@ def rule_matches(
     *,
     registry: FaultRegistry | None = None,
 ) -> bool:
-    """Return True if ``rule`` matches ``ctx`` (before probability sampling)."""
+    """Return True if ``rule`` matches ``ctx`` (before sequence & probability gates)."""
     reg = registry or default_registry
     if not rule.enabled:
         return False
@@ -152,7 +155,7 @@ def rule_matches(
 
 
 class ChaosEngine:
-    """Deterministic chaos rule scheduler and injection audit event recorder."""
+    """Deterministic, stateful chaos rule scheduler with bounded in-memory audit ring buffer."""
 
     def __init__(
         self,
@@ -160,13 +163,18 @@ class ChaosEngine:
         *,
         registry: FaultRegistry | None = None,
         event_log_path: str | Path | None = None,
+        max_events: int = DEFAULT_MAX_EVENTS,
     ) -> None:
         self.registry = registry or default_registry
         self.scenario = validate_scenario(scenario, registry=self.registry)
         self.event_log_path = Path(event_log_path) if event_log_path else None
+        self._max_events = max(0, int(max_events))
         self._lock = threading.RLock()
         self._rng = random.Random(scenario.seed)
-        self._events: list[InjectionEvent] = []
+        self._events: deque[InjectionEvent] = deque(maxlen=self._max_events or None)
+        self._total_events_recorded: int = 0
+        self._rule_match_counts: dict[str, int] = {}
+        self._rule_trigger_counts: dict[str, int] = {}
 
         if self.event_log_path is not None:
             self.event_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,25 +183,78 @@ class ChaosEngine:
     def rng(self) -> random.Random:
         return self._rng
 
-    def reset(self, *, seed: int | None = None, clear_events: bool = True) -> None:
-        """Reset deterministic RNG state and optionally clear recorded events."""
+    @property
+    def max_events(self) -> int:
+        return self._max_events
+
+    @property
+    def total_events_recorded(self) -> int:
+        with self._lock:
+            return self._total_events_recorded
+
+    def rule_stats(self) -> dict[str, dict[str, int]]:
+        """Return per-rule matched and triggered call counts for observability and testing."""
+        with self._lock:
+            return {
+                r.id: {
+                    "matched_calls": self._rule_match_counts.get(r.id, 0),
+                    "triggered_calls": self._rule_trigger_counts.get(r.id, 0),
+                }
+                for r in self.scenario.rules
+            }
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        clear_events: bool = True,
+        reset_counters: bool = True,
+    ) -> None:
+        """Reset deterministic RNG state, optionally clearing recorded events and sequence counters."""
         with self._lock:
             target_seed = self.scenario.seed if seed is None else seed
             self.scenario.seed = target_seed
             self._rng = random.Random(target_seed)
             if clear_events:
                 self._events.clear()
+                self._total_events_recorded = 0
+            if reset_counters:
+                self._rule_match_counts.clear()
+                self._rule_trigger_counts.clear()
 
-    def select_rules(self, ctx: MatchContext) -> list[FaultRule]:
-        """Select matching rules for ``ctx`` using deterministic seeded probability draws."""
+    def select_rules(
+        self,
+        ctx: MatchContext,
+        *,
+        exclude_rule_ids: set[str] | frozenset[str] | None = None,
+        only_tool_rules: bool = False,
+    ) -> list[FaultRule]:
+        """Select matching rules using stateful sequence counters and seeded probability draws."""
         selected: list[FaultRule] = []
         with self._lock:
             for rule in self.scenario.rules:
+                if exclude_rule_ids and rule.id in exclude_rule_ids:
+                    continue
+                if only_tool_rules and not rule.match_tool:
+                    continue
                 if not rule_matches(rule, ctx, registry=self.registry):
+                    continue
+
+                call_num = self._rule_match_counts.get(rule.id, 0) + 1
+                self._rule_match_counts[rule.id] = call_num
+
+                if rule.max_triggers is not None:
+                    if self._rule_trigger_counts.get(rule.id, 0) >= rule.max_triggers:
+                        continue
+                if rule.after_calls is not None and call_num <= rule.after_calls:
+                    continue
+                if rule.on_calls is not None and call_num not in rule.on_calls:
                     continue
                 if rule.probability <= 0.0:
                     continue
+
                 if rule.probability >= 1.0 or self._rng.random() < rule.probability:
+                    self._rule_trigger_counts[rule.id] = self._rule_trigger_counts.get(rule.id, 0) + 1
                     selected.append(rule)
         return selected
 
@@ -203,6 +264,8 @@ class ChaosEngine:
             raise KeyError(f"Unknown fault_type: {rule.fault_type}")
         self.registry.validate_rule_params(rule.fault_type, rule.params, rule_id=rule.id)
         with self._lock:
+            self._rule_match_counts.pop(rule.id, None)
+            self._rule_trigger_counts.pop(rule.id, None)
             for idx, existing in enumerate(self.scenario.rules):
                 if existing.id == rule.id:
                     self.scenario.rules[idx] = rule
@@ -210,17 +273,41 @@ class ChaosEngine:
             self.scenario.rules.append(rule)
         return rule
 
+    def set_rule_state(
+        self,
+        rule_id: str,
+        *,
+        enabled: bool | None = None,
+        probability: float | None = None,
+    ) -> FaultRule | None:
+        """Toggle a rule's enabled state or probability live without wiping its call counters."""
+        with self._lock:
+            for idx, existing in enumerate(self.scenario.rules):
+                if existing.id == rule_id:
+                    updates: dict[str, Any] = {}
+                    if enabled is not None:
+                        updates["enabled"] = bool(enabled)
+                    if probability is not None:
+                        updates["probability"] = float(probability)
+                    updated = existing.model_copy(update=updates) if updates else existing
+                    self.scenario.rules[idx] = updated
+                    return updated
+        return None
+
     def remove_rule(self, rule_id: str) -> bool:
         """Remove a rule by id; return True if found."""
         with self._lock:
             before = len(self.scenario.rules)
             self.scenario.rules = [r for r in self.scenario.rules if r.id != rule_id]
+            self._rule_match_counts.pop(rule_id, None)
+            self._rule_trigger_counts.pop(rule_id, None)
             return len(self.scenario.rules) < before
 
     def record_event(self, event: InjectionEvent) -> InjectionEvent:
-        """Record an injection audit event in memory and append to JSONL if configured."""
+        """Record an injection audit event in bounded ring buffer and append to JSONL if configured."""
         with self._lock:
             self._events.append(event)
+            self._total_events_recorded += 1
             if self.event_log_path is not None:
                 line = json.dumps(event.model_dump(mode="json"), ensure_ascii=False)
                 with self.event_log_path.open("a", encoding="utf-8") as fh:

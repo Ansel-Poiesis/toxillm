@@ -144,8 +144,10 @@ class TestV1InteropAndCompiler(unittest.TestCase):
 
     def test_toxillm_mcp_stdio_server_and_backward_compat_shim(self) -> None:
         import chaos_llm
+        import toxillm
 
-        self.assertEqual(chaos_llm.__version__, "2.0.0")
+        self.assertEqual(chaos_llm.__version__, toxillm.__version__)
+        self.assertEqual(chaos_llm.__version__, "2.1.0")
         server = ToxiLLMMCPServer()
         listed = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert listed is not None

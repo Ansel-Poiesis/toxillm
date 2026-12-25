@@ -58,6 +58,8 @@ class ToxiServer:
         trace_log_path: str | Path | None = None,
         mcp_upstream_url: str | None = None,
         control_token: str | None = None,
+        upstream_timeout: float = 300.0,
+        max_events: int = 10_000,
     ) -> None:
         if scenario is None:
             loaded = ChaosScenario(name="sdk-session", description="Runtime ToxiLLM SDK session")
@@ -68,7 +70,7 @@ class ToxiServer:
 
         self.host = host
         self.port = port or _find_free_port(host)
-        self.engine = ChaosEngine(loaded, event_log_path=event_log_path)
+        self.engine = ChaosEngine(loaded, event_log_path=event_log_path, max_events=max_events)
         self.mcp_proxy = MCPChaosProxy(self.engine, channel="mcp_http")
         self.app = create_app(
             loaded,
@@ -80,6 +82,8 @@ class ToxiServer:
             trace_log_path=trace_log_path,
             mcp_upstream_url=mcp_upstream_url,
             control_token=control_token,
+            upstream_timeout=upstream_timeout,
+            max_events=max_events,
             engine=self.engine,
             mcp_proxy=self.mcp_proxy,
         )
@@ -104,6 +108,15 @@ class ToxiServer:
     def mcp_url(self) -> str:
         """Streamable HTTP MCP proxy endpoint (``http://127.0.0.1:xxxxx/mcp``)."""
         return f"{self.origin}/mcp"
+
+    @property
+    def ui_url(self) -> str:
+        """Zero-build Live Observer UI endpoint (``http://127.0.0.1:xxxxx/_toxi/ui``)."""
+        return f"{self.origin}/_toxi/ui"
+
+    @property
+    def rule_stats(self) -> dict[str, dict[str, int]]:
+        return self.engine.rule_stats()
 
     @property
     def events(self) -> list[InjectionEvent]:
@@ -215,7 +228,7 @@ class GuardrailSuite:
             fault_title = default_registry.get_class(fault_type).metadata.title
         title = fault_title or fault_type
 
-        before_evt_count = len(self.engine.list_events()) if self.engine else 0
+        before_total = self.engine.total_events_recorded if self.engine else 0
         t0 = time.perf_counter()
         try:
             survived, outcome_status, evidence = fn()
@@ -227,7 +240,8 @@ class GuardrailSuite:
 
         injected = []
         if self.engine is not None:
-            new_events = self.engine.list_events()[before_evt_count:]
+            delta = self.engine.total_events_recorded - before_total
+            new_events = self.engine.list_events(limit=delta) if delta > 0 else []
             injected = [f"{e.rule_id}:{e.fault_type}" for e in new_events]
 
         res = TargetCheckResult(

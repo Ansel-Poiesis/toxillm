@@ -21,7 +21,9 @@ for _fault_cls in (
     StreamSabotageFault,
     PolarityFlipFault,
 ):
-    default_registry.register(_fault_cls)
+    default_registry.register(_fault_cls, source="builtin")
+
+default_registry.discover_plugins()
 
 __all__ = [
     "BaseFault",

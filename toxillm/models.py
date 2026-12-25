@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def utc_now_iso() -> str:
@@ -148,11 +148,41 @@ class FaultRule(BaseModel):
         default=None,
         description="Optional substring matched against user/system messages",
     )
+    on_calls: list[int] | None = Field(
+        default=None,
+        description="Optional 1-based matched call numbers on which this rule fires (e.g. [1, 2] for retry drills)",
+    )
+    after_calls: int | None = Field(
+        default=None,
+        ge=0,
+        description="Skip the first N matched calls, then start firing on call N+1 (e.g. after_calls=1 for MCP Rug-Pull)",
+    )
+    max_triggers: int | None = Field(
+        default=None,
+        ge=1,
+        description="Stop firing this rule once it has triggered this many times",
+    )
     params: dict[str, Any] = Field(
         default_factory=dict,
         description="Fault-specific strongly-validated configuration attributes",
     )
     description: str = Field(default="", description="Human-readable rule description")
+
+    @field_validator("on_calls")
+    @classmethod
+    def _validate_on_calls(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if any(c < 1 for c in value):
+            raise ValueError("on_calls entries must be 1-based positive integers (>= 1)")
+        return value
+
+
+class RulePatch(BaseModel):
+    """Partial live update for a rule via PATCH /_toxi/rules/{rule_id}."""
+
+    enabled: bool | None = None
+    probability: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ChaosScenario(BaseModel):
