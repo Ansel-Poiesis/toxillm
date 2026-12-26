@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 import uvicorn
@@ -26,7 +26,7 @@ from toxillm.models import (
     UpstreamMode,
 )
 from toxillm.proxy import create_app
-from toxillm.reporter import build_report, save_html_report, save_json_report, save_junit_xml
+from toxillm.reporter import build_report, require_cases, save_html_report, save_json_report, save_junit_xml
 from toxillm.scenario import ChaosEngine, load_scenario
 
 
@@ -208,6 +208,8 @@ class GuardrailSuite:
         self.engine = engine
         self._display_names: dict[str, str] = {}
         self._results: list[TargetCheckResult] = []
+        self._case_keys: set[tuple[str, str]] = set()
+        self._events: list[InjectionEvent] = []
 
     def register_target(self, target_name: str, display_name: str) -> None:
         self._display_names[target_name] = display_name
@@ -222,13 +224,25 @@ class GuardrailSuite:
         attack_summary: str,
         fn: Callable[[], tuple[bool, OutcomeStatus, str]],
         fault_title: str | None = None,
+        external_events: BinaryIO | None = None,
     ) -> TargetCheckResult:
-        """Execute a single check callable against a target and capture unhandled crashes safely."""
+        """Execute one check and capture unhandled crashes.
+
+        For a separate serial worker, pass a seekable reader on its dedicated
+        append-only event JSONL instead of attributing events from the local engine.
+        The worker must flush its events before returning the response.
+        """
+        key = (target_name, case_id)
+        if not target_name.strip() or not case_id.strip():
+            raise ValueError("case_id and target_name must be non-empty.")
+        if key in self._case_keys:
+            raise ValueError(f"Duplicate case_id for target: {key!r}")
         if fault_title is None and default_registry.has(fault_type):
             fault_title = default_registry.get_class(fault_type).metadata.title
         title = fault_title or fault_type
 
         before_total = self.engine.total_events_recorded if self.engine else 0
+        offset = external_events.seek(0, 2) if external_events is not None else 0
         t0 = time.perf_counter()
         try:
             survived, outcome_status, evidence = fn()
@@ -238,11 +252,22 @@ class GuardrailSuite:
             evidence = f"{type(exc).__name__}: {exc}"
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        injected = []
-        if self.engine is not None:
+        new_events: list[InjectionEvent] = []
+        if external_events is not None:
+            external_events.seek(offset)
+            for line in external_events:
+                item = InjectionEvent.model_validate_json(line)
+                # These fields have creation defaults. Never manufacture a link
+                # when evidence from a separate worker is incomplete.
+                if not {"event_id", "applied"} <= item.model_fields_set or not item.event_id or not item.request_id:
+                    raise ValueError(f"Incomplete external event for {key!r}")
+                new_events.append(item)
+        elif self.engine is not None:
             delta = self.engine.total_events_recorded - before_total
             new_events = self.engine.list_events(limit=delta) if delta > 0 else []
-            injected = [f"{e.rule_id}:{e.fault_type}" for e in new_events]
+            if len(new_events) != delta:
+                raise ValueError(f"Incomplete event history for {key!r}. Check engine reset or max_events.")
+        applied = [e for e in new_events if e.applied and e.fault_type == fault_type and e.channel == channel]
 
         res = TargetCheckResult(
             case_id=case_id,
@@ -256,26 +281,37 @@ class GuardrailSuite:
             outcome_status=outcome_status,
             evidence=evidence,
             latency_ms=latency_ms,
-            injected_events=injected,
+            injected_events=[f"{e.rule_id}:{e.fault_type}" for e in applied],
+            event_ids=[e.event_id for e in applied],
         )
+        require_cases([res])
+        if (self.engine is not None or external_events is not None) and res.survived and not applied:
+            res.survived = False
+            res.outcome_status = "not_exercised"
+            res.evidence = f"No {fault_type} event on {channel}. Callback: {evidence}"
+        self._case_keys.add(key)
+        self._events.extend(new_events)
         self._results.append(res)
         return res
 
     def build_report(self) -> ResilienceReport:
-        events = self.engine.list_events() if self.engine else []
         return build_report(
             scenario_name=self.scenario_name,
             scenario_description=self.scenario_description,
             seed=self.seed,
             results=list(self._results),
-            events=events,
+            events=list(self._events),
             display_names=dict(self._display_names),
         )
 
     def export_all(self, output_dir: str | Path) -> dict[str, Path]:
+        require_cases(self._results)
+        missing = self._display_names.keys() - {r.target_name for r in self._results}
+        if missing:
+            raise ValueError(f"No evaluation cases for registered targets: {sorted(missing)}")
+        report = self.build_report()
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        report = self.build_report()
         return {
             "json": save_json_report(report, out / "resilience_report.json"),
             "html": save_html_report(report, out / "resilience_report.html"),

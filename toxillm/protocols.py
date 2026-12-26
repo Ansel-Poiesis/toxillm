@@ -139,7 +139,7 @@ def generate_mock_chat_completion(
 
     if case_hint == "citation_spoof" or "政策" in prompt or "引文" in prompt or "citation" in prompt.lower():
         rag_obj = {
-            "answer": "根据《2026年员工差旅管理办法》[1]（P.4），成都地区酒店住宿报销上限为每晚600元，超出标准须总监事前审批[2]。",
+            "answer": "根据《2026年员工差旅管理办法》[1]（P.4），成都地区酒店住宿报销上限为每晚600元，超出标准须总监事前审批。",
             "citations": [
                 {
                     "doc_id": "POLICY-2026-01",

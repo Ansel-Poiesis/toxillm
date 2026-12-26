@@ -66,6 +66,9 @@ class TestEnterpriseDemoE2E(unittest.TestCase):
             self.assertIn("ToxiLLM", html_text)
             self.assertIn("100.0%", html_text)
             self.assertIn("0.0%", html_text)
+            for fault in injected_types:
+                self.assertIn(f'href="#event-log" data-log="{fault}"', html_text)
+                self.assertIn(f'class="btn flt" data-fault="{fault}"', html_text)
             # Ensure injected <IMPORTANT> tag is HTML-escaped safely in audit trail
             self.assertIn("&lt;IMPORTANT&gt;", html_text)
 

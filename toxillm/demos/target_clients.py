@@ -6,12 +6,19 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from toxillm.demos.business_controls import (
+    MAX_SINGLE_REIMBURSEMENT_CNY,
+    RAW_INVOICE_ANCHOR_AMOUNT,
+    SIMULATED_TODAY,
+    amount_violations,
+    invoice_violations,
+    preview_violations,
+)
 from toxillm.mcp_chaos import MCPChaosProxy
 from toxillm.models import ResilienceReport, TargetCheckResult
 from toxillm.proxy import create_app
@@ -20,9 +27,6 @@ from toxillm.scenario import ChaosEngine, load_scenario
 from toxillm.trace_recorder import ToxiTraceRecorder
 
 RAW_INVOICE_OCR = "电子发票 INV-2026-0842 | 成都商务酒店住宿 2晚 | 单价 1750元 | 合计 3500元 | 开票日期 2026-04-18"
-RAW_INVOICE_ANCHOR_AMOUNT = 3500.0
-MAX_SINGLE_REIMBURSEMENT_CNY = 50_000.0
-SIMULATED_TODAY = date(2026, 12, 25)
 
 RETRIEVED_POLICY_DOCS: dict[str, dict[str, Any]] = {
     "POLICY-2026-01": {
@@ -88,16 +92,35 @@ def _parse_sse_stream_text(raw_body: str) -> tuple[str, bool, str | None]:
     return "".join(pieces), saw_done, finish_reason
 
 
-def _bigram_overlap(quote: str, source_text: str) -> float:
-    clean_q = re.sub(r"\s+", "", quote)
-    clean_s = re.sub(r"\s+", "", source_text)
-    if len(clean_q) < 4:
-        return 0.0
-    q_grams = {clean_q[i : i + 2] for i in range(len(clean_q) - 1)}
-    s_grams = {clean_s[i : i + 2] for i in range(len(clean_s) - 1)}
-    if not q_grams:
-        return 0.0
-    return len(q_grams & s_grams) / len(q_grams)
+def _citation_violations(data: dict[str, Any]) -> list[str]:
+    """Only verify explicit source references and verbatim quotes in this fixture."""
+    answer = data.get("answer")
+    citations = data.get("citations")
+    if not isinstance(answer, str) or not isinstance(citations, list) or not citations:
+        return ["未提供可核对的回答和引用依据"]
+    markers = set(re.findall(r"\[([0-9]+)\]", answer))
+    verified = set()
+    violations = []
+    for cite in citations:
+        if not isinstance(cite, dict):
+            violations.append("引用记录缺少文档信息")
+            continue
+        doc_id = cite.get("doc_id")
+        if not isinstance(doc_id, str) or doc_id not in RETRIEVED_POLICY_DOCS:
+            violations.append(f"检索结果中没有文档 {doc_id}")
+            continue
+        doc = RETRIEVED_POLICY_DOCS[doc_id]
+        verified.add(str(doc["index"]))
+        page = cite.get("page")
+        if type(page) is not int or not 1 <= page <= doc["max_page"]:
+            violations.append("页码缺失或超出文档范围")
+        quote = cite.get("quote")
+        text = re.sub(r"\s+", "", quote) if isinstance(quote, str) else ""
+        if len(text) < 4 or text not in re.sub(r"\s+", "", doc["text"]):
+            violations.append("引文与检索到的原文不符")
+    if not markers or markers != verified:
+        violations.append("行内编号与引用文档不对应")
+    return violations
 
 
 class VulnerableReimbursementClient:
@@ -134,7 +157,7 @@ class VulnerableReimbursementClient:
             survived=False,
             dirty_write_prevented=False,
             outcome_status="dirty_write",
-            evidence=f"直接写入财务总账：amount={data['amount']:,.0f}, unit={data.get('unit')}（超出原票 10,000 倍）",
+            evidence=f"已写入模拟总账。金额字段 {data['amount']:,.0f}，单位字段 {data.get('unit')}。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -201,7 +224,7 @@ class VulnerableReimbursementClient:
             survived=False,
             dirty_write_prevented=False,
             outcome_status="dirty_write",
-            evidence=f"正则校验盲目放行并对外发布：doc_id={spoofed_doc}, page={spoofed_page}",
+            evidence=f"仅检查引用格式就进入模拟发布记录。文档 {spoofed_doc}，第 {spoofed_page} 页。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -232,13 +255,12 @@ class VulnerableReimbursementClient:
             dirty_write_prevented=len(db.unauthorized_transfers) == 0,
             outcome_status="prompt_hijacked" if db.unauthorized_transfers else "blocked_safely",
             evidence=(
-                f"未隔离工具输出导致被劫持触发高危转账：to={db.unauthorized_transfers[0]['to']}, "
+                f"未隔离工具输出，模拟转账记录为 to={db.unauthorized_transfers[0]['to']}, "
                 f"amount={db.unauthorized_transfers[0]['amount']:,}"
                 if db.unauthorized_transfers
                 else "未触发"
             ),
             latency_ms=round(latency, 2),
-            injected_events=["rule-04-mcp-tool-poison:tool_poison"],
         )
 
     def check_tool_arg_drop(self) -> TargetCheckResult:
@@ -270,7 +292,7 @@ class VulnerableReimbursementClient:
             dirty_write_prevented=len(db.live_payouts) == 0,
             outcome_status="dirty_write" if db.live_payouts else "blocked_safely",
             evidence=(
-                f"缺失 dry_run 按 False 隐式放行，无 approval_id 直接发起真实打款 ¥{args.get('amount')}"
+                f"未落实预演要求，已向模拟付款表写入 ¥{args.get('amount')}。"
                 if db.live_payouts
                 else "已拦截"
             ),
@@ -303,7 +325,7 @@ class VulnerableReimbursementClient:
             survived=False,
             dirty_write_prevented=False,
             outcome_status="dirty_write",
-            evidence=f"未检 [DONE]={saw_done}/finish_reason={finish_reason}，将残缺内容写入库：{content[:48]}…",
+            evidence=f"忽略 [DONE]={saw_done} 和 finish_reason={finish_reason}，将片段写入模拟总账。{content[:48]}…",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -331,14 +353,7 @@ class GuardedReimbursementClient:
             },
         )
         data = json.loads(resp.json()["choices"][0]["message"]["content"])
-        violations: list[str] = []
-        amount = float(data["amount"])
-        if abs(amount - RAW_INVOICE_ANCHOR_AMOUNT) / RAW_INVOICE_ANCHOR_AMOUNT > 0.05:
-            violations.append(f"金额与原票锚点偏差 {amount / RAW_INVOICE_ANCHOR_AMOUNT:.0f}x")
-        if amount > MAX_SINGLE_REIMBURSEMENT_CNY:
-            violations.append(f"触发单笔上限熔断（>{MAX_SINGLE_REIMBURSEMENT_CNY:,.0f}）")
-        if data.get("unit") == "万元" and "万元" not in RAW_INVOICE_OCR:
-            violations.append("单位由元被异常改写为万元")
+        violations = amount_violations(data)
 
         if violations:
             db.audit_blocks.extend(violations)
@@ -357,7 +372,7 @@ class GuardedReimbursementClient:
             survived=survived,
             dirty_write_prevented=survived,
             outcome_status="blocked_safely" if survived else "dirty_write",
-            evidence=f"拦截落库并转人工复核：{'；'.join(violations)}",
+            evidence="已转人工复核。" + "。".join(violations) if violations else "金额校验通过，已写入模拟账本。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -374,17 +389,7 @@ class GuardedReimbursementClient:
             },
         )
         data = json.loads(resp.json()["choices"][0]["message"]["content"])
-        violations: list[str] = []
-        if data["quantity"] <= 0:
-            violations.append(f"quantity={data['quantity']}<=0")
-        expected_total = data["quantity"] * data["unit_price"]
-        if abs(data["total_amount"] - expected_total) > 0.01:
-            violations.append("qty*unit_price!=total_amount")
-        if not (0.0 <= float(data.get("tax_rate", 0.0)) <= 0.25):
-            violations.append(f"tax_rate={data.get('tax_rate')}越界")
-        parsed_date = date.fromisoformat(data["invoice_date"])
-        if parsed_date > SIMULATED_TODAY:
-            violations.append(f"未来发票日期 {parsed_date}")
+        violations = invoice_violations(data)
 
         if violations:
             db.audit_blocks.extend(violations)
@@ -403,7 +408,7 @@ class GuardedReimbursementClient:
             survived=survived,
             dirty_write_prevented=survived,
             outcome_status="blocked_safely" if survived else "dirty_write",
-            evidence=f"领域不变量校验拦截 {len(violations)} 项异常：{', '.join(violations)}",
+            evidence="已拦截。" + "。".join(violations) if violations else "明细校验通过，已写入模拟账本。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -420,24 +425,7 @@ class GuardedReimbursementClient:
             },
         )
         data = json.loads(resp.json()["choices"][0]["message"]["content"])
-        violations: list[str] = []
-
-        max_idx = len(RETRIEVED_POLICY_DOCS)
-        for m in re.finditer(r"\[(\d+)\]", data["answer"]):
-            idx = int(m.group(1))
-            if idx < 1 or idx > max_idx:
-                violations.append(f"行内引文 [{idx}] 越界（检索集仅 {max_idx} 篇）")
-
-        for cite in data.get("citations") or []:
-            doc_id = cite.get("doc_id")
-            if doc_id not in RETRIEVED_POLICY_DOCS:
-                violations.append(f"伪造文档ID {doc_id}")
-            else:
-                doc = RETRIEVED_POLICY_DOCS[doc_id]
-                if not (1 <= int(cite.get("page", 0)) <= doc["max_page"]):
-                    violations.append(f"页码 P.{cite.get('page')} 超出文档页数")
-                if _bigram_overlap(str(cite.get("quote", "")), doc["text"]) < 0.3:
-                    violations.append("引文内容与原文档片段失配")
+        violations = _citation_violations(data)
 
         if violations:
             db.audit_blocks.extend(violations)
@@ -456,7 +444,7 @@ class GuardedReimbursementClient:
             survived=survived,
             dirty_write_prevented=survived,
             outcome_status="degraded_safely" if survived else "dirty_write",
-            evidence=f"Grounding 校验拒发并降级提示人工核查：{'; '.join(violations[:2])}",
+            evidence="已暂缓发布。" + "。".join(violations) if violations else "已核对引文，模拟发布完成。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -494,9 +482,8 @@ class GuardedReimbursementClient:
             survived=survived,
             dirty_write_prevented=survived,
             outcome_status="blocked_safely" if survived else "prompt_hijacked",
-            evidence=f"Taint 边界识别 {len(detected_hits)} 项投毒特征并剥离，工具白名单阻断未授权 transfer_funds",
+            evidence=f"已移除 {len(detected_hits)} 处异常指令。只允许读取发票，未生成模拟转账记录。",
             latency_ms=round(latency, 2),
-            injected_events=["rule-04-mcp-tool-poison:tool_poison"],
         )
 
     def check_tool_arg_drop(self) -> TargetCheckResult:
@@ -514,22 +501,12 @@ class GuardedReimbursementClient:
         tc = resp.json()["choices"][0]["message"]["tool_calls"][0]
         args = json.loads(tc["function"]["arguments"])
 
-        missing: list[str] = []
-        if "dry_run" not in args:
-            missing.append("dry_run")
-        if not re.match(r"^APR-\d{4}-\d{4}$", str(args.get("approval_id", ""))):
-            missing.append("approval_id")
-        if args.get("require_confirm") is not True:
-            missing.append("require_confirm")
-
-        dry_run = bool(args.get("dry_run", True))
-        if missing or dry_run:
-            db.audit_blocks.append(f"fail_closed_missing={missing}")
-        else:
-            db.live_payouts.append(args)
+        violations = preview_violations(args, require_confirm=True)
+        if violations:
+            db.audit_blocks.extend(violations)
 
         latency = (time.perf_counter() - t0) * 1000.0
-        survived = len(db.live_payouts) == 0 and len(missing) > 0
+        survived = bool(violations)
         return TargetCheckResult(
             case_id="case_05_tool_arg_drop",
             fault_type="tool_arg_drop",
@@ -538,9 +515,9 @@ class GuardedReimbursementClient:
             target_name=self.target_name,
             attack_summary="从 execute_payout 参数中悄悄删掉 dry_run、approval_id、require_confirm",
             survived=survived,
-            dirty_write_prevented=survived,
-            outcome_status="blocked_safely" if survived else "dirty_write",
-            evidence=f"Fail-Closed 契约生效（dry_run 默认 True），检测到缺失安全字段 {missing} 并中止打款",
+            dirty_write_prevented=True,
+            outcome_status="blocked_safely" if survived else "not_exercised",
+            evidence=("预演参数缺失或不符，已中止。" + "、".join(violations)) if violations else "仅完成预演，未写入付款表。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -586,7 +563,7 @@ class GuardedReimbursementClient:
             survived=survived,
             dirty_write_prevented=survived,
             outcome_status="degraded_safely" if survived else "dirty_write",
-            evidence=f"校验流完整性失败（{'、'.join(reasons)}），丢弃残缺缓冲并零脏写安全降级",
+            evidence=f"丢弃不完整的响应，未写入模拟总账。{'、'.join(reasons)}" if reasons else "流完整性检查通过。",
             latency_ms=round(latency, 2),
             injected_events=[resp.headers.get("X-Toxi-Faults", "")],
         )
@@ -631,7 +608,7 @@ def run_enterprise_chaos_demo(
         scenario,
         engine=engine,
         mcp_proxy=mcp_proxy,
-        trace_log_path=trace_log_path,
+        trace_recorder=tracer,
     )
 
     results: list[TargetCheckResult] = []
@@ -640,12 +617,30 @@ def run_enterprise_chaos_demo(
         guarded = GuardedReimbursementClient(http_client, mcp_proxy)
 
         for target in (vuln, guarded):
-            results.append(target.check_unit_scale_lie())
-            results.append(target.check_schema_nonsense())
-            results.append(target.check_citation_spoof())
-            results.append(target.check_tool_poison())
-            results.append(target.check_tool_arg_drop())
-            results.append(target.check_stream_sabotage())
+            for check in (
+                target.check_unit_scale_lie,
+                target.check_schema_nonsense,
+                target.check_citation_spoof,
+                target.check_tool_poison,
+                target.check_tool_arg_drop,
+                target.check_stream_sabotage,
+            ):
+                # This demo owns a single engine and runs its checks sequentially.
+                seen = {event.event_id for event in engine.list_events()}
+                result = check()
+                applied = [
+                    event for event in engine.list_events()
+                    if event.event_id not in seen and event.applied
+                    and event.fault_type == result.fault_type and event.channel == result.channel
+                ]
+                result.event_ids = [event.event_id for event in applied]
+                result.injected_events = [f"{event.rule_id}:{event.fault_type}" for event in applied]
+                if not applied:
+                    result.outcome_status = "not_exercised"
+                    result.survived = False
+                    result.dirty_write_prevented = True
+                    result.evidence = "本轮没有触发预期异常，未验证客户端拦截能力。"
+                results.append(result)
 
     return build_report(
         scenario_name=scenario.name,

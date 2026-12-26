@@ -50,6 +50,18 @@
 
 ### 2. 单文件离线韧性审计报告（含词级 Diff 高亮与双主题）
 
+在新的空目录中生成一份内置报销演练，避免覆盖之前的记录。
+
+```powershell
+python -m toxillm demo --output-dir .runtime/review-01 --min-score 95 --target guarded_erp_client
+```
+
+打开 `resilience_report.html`，选择一项用例，分别查看两种客户端如何处理同一类异常。单侧「查看日志」按实际事件编号定位，「查看本项日志」对照该用例的两侧记录。可按事件编号回查 `chaos_events.jsonl`，再按请求编号查找轨迹。界面展示摘录，金额字段和单位字段应分别核对。导出的 CSV 含全部用例，日志筛选只影响网页。
+
+`injected_events` 继续保存旧规则标签，新增 `event_ids` 对应本次调用的已触发事件。无编号的旧报告仍可查看，无法验证归属时不会按同名规则猜配。JUnit 的每项 `system-out` 保存事件编号、请求编号、处置与理由。未触发的预定场景记作 `not_exercised`，不能计为安全拦截。门槛按未舍入的通过数和总数计算。`diff-reports --fail-on-regression` 同时检查被移除的用例、变更的通道或异常类型，以及原有证据关联丢失。
+
+本地 SQLite 演练只写入模拟账本，模拟付款行不代表真实交易。SDK 通过顺序执行前后的记录增量建立归属。独立进程须使用专用、只追加的事件日志，写完事件再返回。并发套件请使用独立记录源。归档报告前需复核日志摘录及业务字段是否适合分享。
+
 运行 `toxillm demo` 或 `toxillm sql-drill` 自动导出零外链单文件 HTML 报告、JSON 与 JUnit XML，直接给出无护栏客户端与带护栏客户端的逐项对抗矩阵及载荷词级高亮差异：
 
 <p align="center">

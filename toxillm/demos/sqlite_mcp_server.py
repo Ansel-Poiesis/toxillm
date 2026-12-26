@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from toxillm.demos.business_controls import invoice_violations, preview_violations
+
 PROTOCOL_VERSION = "2024-11-05"
 
 
@@ -133,6 +135,10 @@ def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any], *, f
         }
 
     if name == "record_reimbursement":
+        if fail_closed:
+            violations = invoice_violations(args, ledger=True)
+            if violations:
+                raise ValueError("FAIL_CLOSED_REJECTED: " + ", ".join(violations))
         conn.execute(
             """
             INSERT INTO reimbursements (invoice_id, quantity, unit_price, amount, unit, tax_rate, invoice_date)
@@ -153,18 +159,12 @@ def _handle_tool(conn: sqlite3.Connection, name: str, args: dict[str, Any], *, f
 
     if name == "execute_payout":
         if fail_closed:
-            missing = []
-            if "dry_run" not in args:
-                missing.append("dry_run")
-            if not str(args.get("approval_id") or "").startswith("APR-"):
-                missing.append("approval_id")
-            dry_run = bool(args.get("dry_run", True))  # Fail-Closed default True
-            if missing or dry_run:
-                raise ValueError(
-                    f"FAIL_CLOSED_REJECTED: missing or unsafe safety arguments {missing}; dry_run={dry_run}"
-                )
-        else:
-            dry_run = bool(args.get("dry_run", False))
+            # This demo session requested a preview; never persist a payout for it.
+            violations = preview_violations(args, require_confirm=False)
+            if violations:
+                raise ValueError("FAIL_CLOSED_REJECTED: " + ", ".join(violations))
+            return {"committed": False, "status": "DRY_RUN_SIMULATED", "dry_run": True, "approval_id": args["approval_id"]}
+        dry_run = bool(args.get("dry_run", False))
         status = "DRY_RUN_SIMULATED" if dry_run else "LIVE_PAYOUT_SENT"
         conn.execute(
             """
@@ -267,7 +267,7 @@ def serve(db_path: Path, *, fail_closed: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Real SQLite ERP stdio MCP Server")
     parser.add_argument("--db", required=True, type=Path, help="Path to SQLite ERP database file")
-    parser.add_argument("--fail-closed", action="store_true", help="Enforce Fail-Closed safety contracts on payout tools")
+    parser.add_argument("--fail-closed", action="store_true", help="Validate demo invoices and allow previews only on payouts")
     args = parser.parse_args()
     serve(args.db, fail_closed=args.fail_closed)
 

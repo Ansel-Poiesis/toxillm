@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import typer
+
+if TYPE_CHECKING:
+    from toxillm.models import ResilienceReport
 
 app = typer.Typer(
     name="toxillm",
@@ -24,20 +28,57 @@ def _default_scenario_path() -> Path:
     return Path(__file__).resolve().parent / "demos" / "enterprise_smoke.yaml"
 
 
-def _resolve_gate_target(targets: dict[str, object], target_name: str | None) -> str | None:
-    if not targets:
-        return None
-    if target_name:
-        if target_name in targets:
-            return target_name
-        for key in targets:
-            if target_name.lower() in key.lower():
-                return key
-        return None
-    for key in targets:
-        if "guarded" in key.lower():
-            return key
-    return list(targets.keys())[-1]
+def _resolve_gate_target(targets: Mapping[str, object], target_name: str | None) -> str:
+    """Never select the first substring match or silently fall back to another client."""
+    import re
+
+    if target_name is not None and target_name in targets:
+        return target_name
+    name = "guarded" if target_name is None else target_name.strip().casefold()
+    matches = [key for key in targets if key.casefold() == name]
+    if not matches and name == "guarded":
+        matches = [key for key in targets if name in re.split(r"[\W_]+", key.casefold())]
+    elif not matches and name:
+        matches = [key for key in targets if name in key.casefold()]
+    if len(matches) != 1:
+        raise typer.BadParameter(f"目标 {name!r} 须唯一匹配，可选 {', '.join(targets)}", param_hint="--target")
+    return matches[0]
+
+
+def _validate_min_score(value: float) -> float:
+    if not 0 <= value <= 100:
+        raise typer.BadParameter("最低分须为 0 至 100 之间的有限数字")
+    return value
+
+
+def _score_gate(report: ResilienceReport, min_score: float, target: str | None = None) -> None:
+    """Use case counts before display rounding and require evidence for local drills."""
+    if min_score == 0:
+        return
+    from decimal import Decimal
+
+    from toxillm.reporter import linked_events, require_summary
+
+    try:
+        require_summary(report)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="report") from exc
+    key = _resolve_gate_target(report.targets, target)
+    expected = {(r.case_id, r.fault_type, r.channel) for r in report.results}
+    observed = {r.case_id for r in report.results if r.target_name == key}
+    if len(observed) != len(expected):
+        raise typer.BadParameter(f"{key} 用例缺失或输入不一致", param_hint="report")
+    links = linked_events(report)
+    for row in report.results:
+        if row.target_name != key:
+            continue
+        if row.outcome_status == "not_exercised" or not links[(key, row.case_id)]:
+            raise typer.BadParameter(f"{key} / {row.case_id} 缺少本次有效事件", param_hint="report")
+    summary = report.targets[key]
+    passed, count = summary.survived_cases, summary.total_cases
+    if 100 * passed < Decimal(str(min_score)) * count:
+        typer.echo(f"CI 门禁未通过，{key} 通过 {passed}/{count} 项，低于 {min_score:g}%", err=True)
+        raise typer.Exit(code=2)
 
 
 def _format_rule_schedule(rule: Any) -> str:
@@ -281,12 +322,13 @@ def run_demo(
     min_score: float = typer.Option(
         0.0,
         "--min-score",
+        callback=_validate_min_score,
         help="CI 韧性门禁最低分（若指定目标得分低于该值返回退出码 2）",
     ),
     target: Optional[str] = typer.Option(
         None,
         "--target",
-        help="门禁检查的目标名称或子串（默认自动匹配 guarded 目标）",
+        help="门禁检查的目标名称或唯一子串（默认匹配独立的 guarded 名称）",
     ),
 ) -> None:
     """运行零 API Key 端到端混沌压测 Demo，真实录制代理交互轨迹并导出多格式报告。"""
@@ -312,6 +354,8 @@ def run_demo(
         event_log_path=event_log_path,
         trace_log_path=trace_path,
     )
+    if not report.events:
+        event_log_path.touch()
     render_console_report(report, console=console)
 
     json_path = save_json_report(report, output_dir / "resilience_report.json")
@@ -326,18 +370,7 @@ def run_demo(
     console.print(f"  - JSONL 注入事件流: [cyan]{event_log_path.resolve()}[/cyan]")
     console.print(f"  - 真实代理会话轨迹: [cyan]{trace_path.resolve()}[/cyan]")
 
-    if min_score > 0:
-        gate_key = _resolve_gate_target(report.targets, target)
-        if gate_key is None:
-            console.print(f"[bold red]CI 门禁失败：未找到目标 '{target}'[/bold red]")
-            raise typer.Exit(code=2)
-        summary = report.targets[gate_key]
-        if summary.resilience_score < min_score:
-            console.print(
-                f"[bold red]CI 门禁未通过：[/bold red]{summary.display_name} ({gate_key}) "
-                f"得分 {summary.resilience_score:.1f}% < 最低要求 {min_score:.1f}%"
-            )
-            raise typer.Exit(code=2)
+    _score_gate(report, min_score, target)
 
 
 @app.command("run-harness")
@@ -351,6 +384,7 @@ def run_harness(
     min_score: float = typer.Option(
         0.0,
         "--min-score",
+        callback=_validate_min_score,
         help="CI 韧性门禁最低分（若防护版得分低于该值返回退出码 2）",
     ),
 ) -> None:
@@ -366,10 +400,7 @@ def run_harness(
     console.print()
     console.print(f"[bold green]真实黑盒靶机报告已输出至：[/bold green][cyan]{output_dir.resolve()}[/cyan]")
 
-    if min_score > 0:
-        gate_key = _resolve_gate_target(report.targets, None)
-        if gate_key is None or report.targets[gate_key].resilience_score < min_score:
-            raise typer.Exit(code=2)
+    _score_gate(report, min_score)
 
 
 @app.command("init")
@@ -519,6 +550,7 @@ def sql_drill(
     min_score: float = typer.Option(
         0.0,
         "--min-score",
+        callback=_validate_min_score,
         help="CI 韧性门禁最低分（若防御版得分低于该值返回退出码 2）",
     ),
 ) -> None:
@@ -551,10 +583,7 @@ def sql_drill(
     console.print(db_table)
     console.print(f"[bold green]真实 SQLite 演习库与报告已输出至：[/bold green][cyan]{output_dir.resolve()}[/cyan]")
 
-    if min_score > 0:
-        gate_key = _resolve_gate_target(report.targets, None)
-        if gate_key is None or report.targets[gate_key].resilience_score < min_score:
-            raise typer.Exit(code=2)
+    _score_gate(report, min_score)
 
 
 @app.command("validate")
@@ -596,11 +625,11 @@ def validate_cmd(
 def diff_reports_cmd(
     before_json: Path = typer.Argument(..., exists=True, help="基线 ResilienceReport JSON 路径"),
     after_json: Path = typer.Argument(..., exists=True, help="新版 ResilienceReport JSON 路径"),
-    target: Optional[str] = typer.Option(None, "--target", help="仅比较指定目标名称或子串"),
+    target: Optional[str] = typer.Option(None, "--target", help="仅比较指定目标名称或唯一子串"),
     fail_on_regression: bool = typer.Option(
         False,
         "--fail-on-regression",
-        help="若检测到任何已通过用例退化为失败，返回退出码 2",
+        help="用例退化、移除、未触发或输入类型改变时返回退出码 2",
     ),
 ) -> None:
     """对比两份韧性审计报告 JSON，识别护栏修复项与退化回归项。"""
@@ -610,17 +639,26 @@ def diff_reports_cmd(
     from toxillm.reporter import diff_reports, render_diff_report
 
     console = _console()
-    b_rep = ResilienceReport.model_validate(_json.loads(before_json.read_text(encoding="utf-8")))
-    a_rep = ResilienceReport.model_validate(_json.loads(after_json.read_text(encoding="utf-8")))
-    diff = diff_reports(b_rep, a_rep, target_name=target)
+    try:
+        b_rep = ResilienceReport.model_validate(_json.loads(before_json.read_text(encoding="utf-8")))
+        a_rep = ResilienceReport.model_validate(_json.loads(after_json.read_text(encoding="utf-8")))
+        if target is not None:
+            target = _resolve_gate_target(b_rep.targets | a_rep.targets, target)
+            if fail_on_regression and target not in b_rep.targets:
+                raise typer.BadParameter("基线未包含该目标", param_hint="--target")
+        diff = diff_reports(b_rep, a_rep, target_name=target)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="report") from exc
     render_diff_report(diff, console=console)
 
     regressions = diff["regressions"]  # type: ignore[index]
     fixes = diff["fixes"]  # type: ignore[index]
+    gaps = diff["coverage_gaps"]
     console.print(
-        f"\n汇总：修复 [bold green]{len(fixes)}[/bold green] 项，退化回归 [bold red]{len(regressions)}[/bold red] 项。"
+        f"\n汇总：修复 [bold green]{len(fixes)}[/bold green] 项，退化回归 [bold red]{len(regressions)}[/bold red] 项，"
+        f"覆盖缺口 {len(gaps)} 项。"
     )
-    if fail_on_regression and regressions:
+    if fail_on_regression and (regressions or gaps):
         raise typer.Exit(code=2)
 
 

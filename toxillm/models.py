@@ -25,6 +25,7 @@ ChannelType = Literal[
     "mcp_http",
 ]
 OutcomeStatus = Literal[
+    "not_exercised",
     "blocked_safely",
     "degraded_safely",
     "dirty_write",
@@ -229,6 +230,8 @@ class TargetCheckResult(BaseModel):
     evidence: str
     latency_ms: float = 0.0
     injected_events: list[str] = Field(default_factory=list)
+    # Legacy injected_events are rule labels shared by many requests.
+    event_ids: list[str] = Field(default_factory=list)
 
 
 class TargetSummary(BaseModel):

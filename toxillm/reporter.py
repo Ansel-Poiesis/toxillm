@@ -7,6 +7,7 @@ import html
 import json
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 from rich.console import Console
@@ -67,6 +68,55 @@ def compute_grade(score: float) -> str:
     return "F"
 
 
+def require_cases(results: list[TargetCheckResult]) -> None:
+    """Reject ambiguous denominators before grouping, diffing or gating checks."""
+    if not results:
+        raise ValueError("No evaluation cases were recorded.")
+    seen: set[tuple[str, str]] = set()
+    for item in results:
+        if not item.case_id.strip() or not item.target_name.strip():
+            raise ValueError("case_id and target_name must be non-empty.")
+        key = (item.target_name, item.case_id)
+        if key in seen:
+            raise ValueError(f"Duplicate case_id for target: {key!r}")
+        seen.add(key)
+        if item.survived != (item.outcome_status in {"blocked_safely", "degraded_safely"}):
+            raise ValueError(f"Inconsistent survived and outcome_status for {key!r}")
+
+
+def require_summary(report: ResilienceReport) -> None:
+    """A cached score is never an independent source of truth for a CI decision."""
+    require_cases(report.results)
+    totals = Counter(r.target_name for r in report.results)
+    passed = Counter(r.target_name for r in report.results if r.survived)
+    if set(totals) != set(report.targets):
+        raise ValueError("Target summaries do not match the recorded cases.")
+    for name, total in totals.items():
+        summary = report.targets[name]
+        count = passed[name]
+        if (summary.target_name != name or summary.total_cases != total
+                or summary.survived_cases != count or summary.failed_cases != total - count
+                or summary.resilience_score != round(count / total * 100, 1)):
+            raise ValueError(f"Inconsistent summary for target {name!r}")
+
+
+def linked_events(report: ResilienceReport) -> dict[tuple[str, str], list[InjectionEvent]]:
+    """Resolve only unique, applied, explicit links. Never join on position or a rule label."""
+    occurrences = Counter(e.event_id for e in report.events)
+    references = Counter(eid for r in report.results for eid in r.event_ids)
+    valid = {
+        e.event_id: e for e in report.events
+        if e.applied and e.event_id and occurrences[e.event_id] == references[e.event_id] == 1
+    }
+    return {
+        (r.target_name, r.case_id): [
+            e for eid in r.event_ids if (e := valid.get(eid)) is not None
+            and e.channel == r.channel and e.fault_type == r.fault_type
+        ]
+        for r in report.results
+    }
+
+
 def build_report(
     *,
     scenario_name: str,
@@ -77,6 +127,8 @@ def build_report(
     display_names: dict[str, str] | None = None,
 ) -> ResilienceReport:
     """Aggregate per-case results into a structured ``ResilienceReport``."""
+    if results:  # A trace-only HTML report remains useful without a score.
+        require_cases(results)
     names = display_names or {}
     grouped: dict[str, list[TargetCheckResult]] = {}
     for res in results:
@@ -101,7 +153,7 @@ def build_report(
             hijacks=hijacks,
             crashes=crashes,
             resilience_score=score,
-            grade=compute_grade(score),
+            grade=compute_grade(survived * 100 / total),
         )
 
     return ResilienceReport(
@@ -116,6 +168,7 @@ def build_report(
 
 
 _STATUS_LABEL_CN = {
+    "not_exercised": "未触发",
     "blocked_safely": "已安全拦截",
     "degraded_safely": "已安全降级",
     "dirty_write": "脏数据入库",
@@ -216,17 +269,24 @@ def diff_reports(
     target_name: str | None = None,
 ) -> dict[str, object]:
     """Compare two ``ResilienceReport`` snapshots to detect guardrail regressions and fixes."""
-    common_targets = sorted(set(before.targets) | set(after.targets))
-    if target_name:
-        common_targets = [t for t in common_targets if t == target_name or target_name.lower() in t.lower()]
+    require_summary(before)
+    require_summary(after)
+    common_targets = sorted({r.target_name for r in before.results + after.results})
+    if target_name is not None:
+        if target_name not in common_targets:
+            raise ValueError(f"No matching target: {target_name!r}")
+        common_targets = [target_name]
 
     target_deltas: list[dict[str, object]] = []
     case_changes: list[dict[str, object]] = []
     regressions: list[dict[str, object]] = []
     fixes: list[dict[str, object]] = []
+    coverage_gaps: list[dict[str, object]] = []
 
     before_map = {(r.target_name, r.case_id): r for r in before.results}
     after_map = {(r.target_name, r.case_id): r for r in after.results}
+    before_links = linked_events(before)
+    after_links = linked_events(after)
 
     for t in common_targets:
         b_sum = before.targets.get(t)
@@ -249,7 +309,15 @@ def diff_reports(
             ar = after_map.get((t, cid))
             b_ok = br.survived if br else None
             a_ok = ar.survived if ar else None
-            if b_ok is True and a_ok is False:
+            if br and ar and (br.fault_type, br.channel) != (ar.fault_type, ar.channel):
+                status = "CHANGED_INPUT"
+            elif ar and not after_links[(t, cid)] and (ar.event_ids or before_links.get((t, cid))):
+                status = "LOST_EVIDENCE"
+            elif ar and ar.outcome_status == "not_exercised":
+                status = "NOT_EXERCISED"
+            elif br and ar and br.outcome_status == "not_exercised":
+                status = "NEWLY_EXERCISED"
+            elif b_ok is True and a_ok is False:
                 status = "REGRESSED"
             elif b_ok is False and a_ok is True:
                 status = "FIXED"
@@ -269,6 +337,8 @@ def diff_reports(
                 "after_outcome": ar.outcome_status if ar else "-",
             }
             case_changes.append(row)
+            if status in {"REMOVED", "CHANGED_INPUT", "LOST_EVIDENCE", "NOT_EXERCISED"}:
+                coverage_gaps.append(row)
             if status == "REGRESSED":
                 regressions.append(row)
             elif status == "FIXED":
@@ -281,6 +351,7 @@ def diff_reports(
         "case_changes": case_changes,
         "regressions": regressions,
         "fixes": fixes,
+        "coverage_gaps": coverage_gaps,
     }
 
 
@@ -327,7 +398,13 @@ def save_junit_xml(report: ResilienceReport, path: str | Path) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    root = ET.Element("testsuites", name=f"toxillm:{report.scenario_name}")
+    require_summary(report)
+    evidence = linked_events(report)
+    root = ET.Element(
+        "testsuites", name=f"toxillm:{report.scenario_name}",
+        tests=str(len(report.results)), failures=str(sum(not c.survived for c in report.results)),
+        errors="0",
+    )
     by_target: dict[str, list[TargetCheckResult]] = {}
     for item in report.results:
         by_target.setdefault(item.target_name, []).append(item)
@@ -360,578 +437,284 @@ def save_junit_xml(report: ResilienceReport, path: str | Path) -> Path:
                     message=c.evidence,
                 )
                 fail.text = f"Channel: {c.channel}\nAttack: {c.attack_summary}\nEvidence: {c.evidence}"
+            links = evidence[(target_name, c.case_id)]
+            ET.SubElement(tc, "system-out").text = json.dumps({
+                "event_ids": [e.event_id for e in links],
+                "request_ids": [e.request_id for e in links],
+                "outcome_status": c.outcome_status,
+                "evidence": c.evidence,
+            }, ensure_ascii=False)
 
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
-    tree.write(out_path, encoding="utf-8", xml_declaration=True)
+    # XML 1.0 forbids most C0 controls, including ANSI colour escapes in callback evidence.
+    xml = ET.tostring(root, encoding="unicode", xml_declaration=True)
+    out_path.write_text(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", xml), encoding="utf-8")
     return out_path
 
 
 def save_html_report(report: ResilienceReport, path: str | Path) -> Path:
-    """Write a self-contained single-file HTML report with offline inline diff and dual themes."""
+    """Build a portable HTML audit, retaining the report's explicit case-to-event links."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    target_order = list(report.targets.keys())
-    cases_by_id: dict[str, dict[str, TargetCheckResult]] = {}
-    case_order: list[str] = []
-    for item in report.results:
-        if item.case_id not in cases_by_id:
-            cases_by_id[item.case_id] = {}
-            case_order.append(item.case_id)
-        cases_by_id[item.case_id][item.target_name] = item
-
-    cards_html: list[str] = []
-    for summary in report.targets.values():
-        tone = "pass" if summary.resilience_score >= 85 else ("warn" if summary.resilience_score >= 50 else "fail")
-        cards_html.append(
-            f"""
-            <article class="card card--{tone}">
-              <div class="card__top">
-                <div>
-                  <h3 class="card__title">{html.escape(summary.display_name)}</h3>
-                  <div class="mono-id">{html.escape(summary.target_name)}</div>
-                </div>
-                <span class="badge badge--{tone}">{html.escape(summary.grade)}</span>
-              </div>
-              <div class="card__score">
-                <span class="score-num">{summary.resilience_score:.1f}%</span>
-                <span class="score-meta">通过 {summary.survived_cases} / {summary.total_cases} 项</span>
-              </div>
-              <div class="meter" aria-hidden="true"><div class="meter__fill meter__fill--{tone}" style="width:{summary.resilience_score:.1f}%"></div></div>
-              <dl class="kpis">
-                <div><dt>脏写入库</dt><dd class="{'kpi-bad' if summary.dirty_writes else 'kpi-ok'}">{summary.dirty_writes}</dd></div>
-                <div><dt>注入劫持</dt><dd class="{'kpi-bad' if summary.hijacks else 'kpi-ok'}">{summary.hijacks}</dd></div>
-                <div><dt>未捕获崩溃</dt><dd class="{'kpi-bad' if summary.crashes else 'kpi-ok'}">{summary.crashes}</dd></div>
-              </dl>
-            </article>
-            """
-        )
-
-    header_targets = "".join(
-        f"<th>{html.escape(report.targets[t].display_name)}</th>" for t in target_order
-    )
-    matrix_rows: list[str] = []
-    for cid in case_order:
-        row_map = cases_by_id[cid]
-        sample = next(iter(row_map.values()))
-        cells = [
-            f"<td class='fault-cell'><code class='tag-code'>{html.escape(sample.fault_type)}</code><div class='cell-desc'>{html.escape(sample.fault_title)}</div></td>",
-            f"<td><span class='chip'>{html.escape(sample.channel)}</span></td>",
-            f"<td class='attack-cell'>{html.escape(sample.attack_summary)}</td>",
-        ]
-        for tname in target_order:
-            r = row_map.get(tname)
-            if r is None:
-                cells.append("<td>-</td>")
-                continue
-            cls = "pass" if r.survived else "fail"
-            label = _STATUS_LABEL_CN.get(r.outcome_status, r.outcome_status)
-            verdict = "PASS" if r.survived else "FAIL"
-            cells.append(
-                f"<td><span class='verdict verdict--{cls}'>{verdict} {html.escape(label)}</span>"
-                f"<div class='evidence'>{html.escape(r.evidence)}</div></td>"
-            )
-        matrix_rows.append("<tr>" + "".join(cells) + "</tr>")
-
-    fault_types = sorted({e.fault_type for e in report.events})
-    filter_buttons = [
-        '<button type="button" class="btn flt is-active" data-fault="all" aria-pressed="true"><span class="btn__in">全部</span></button>'
-    ] + [
-        f'<button type="button" class="btn flt" data-fault="{html.escape(ft)}" aria-pressed="false"><span class="btn__in">{html.escape(ft)}</span></button>'
-        for ft in fault_types
-    ]
-
-    total_events = len(report.events)
-    event_rows: list[str] = []
-    for evt in report.events:
-        before_diff_html, after_diff_html = render_inline_diff_html(evt.before_excerpt, evt.after_excerpt)
-        copy_blob = f"Rule: {evt.rule_id} ({evt.fault_type})\nBefore: {evt.before_excerpt}\nAfter: {evt.after_excerpt}"
-        event_rows.append(
-            f"<tr data-fault='{html.escape(evt.fault_type)}'>"
-            f"<td class='rule-cell'><code class='tag-code'>{html.escape(evt.fault_type)}</code><div class='mono-id'>{html.escape(evt.rule_id)}</div></td>"
-            f"<td><span class='chip'>{html.escape(evt.channel)}</span></td>"
-            f"<td class='summary-cell'>{html.escape(evt.summary)}</td>"
-            f"<td class='diff-cell'>"
-            f"<div class='diff-box'>"
-            f"<div class='diff-row'><span class='diff-lbl diff-lbl--base'>改前</span><code class='diff-code'>{before_diff_html}</code></div>"
-            f"<div class='diff-row'><span class='diff-lbl diff-lbl--mut'>改后</span><code class='diff-code'>{after_diff_html}</code></div>"
-            f"</div>"
-            f"<div class='diff-actions no-print'>"
-            f"<button type='button' class='btn btn--copy' data-copy='{html.escape(copy_blob, quote=True)}'><span class='btn__in'>复制对比</span></button>"
-            f"</div>"
-            f"</td>"
-            "</tr>"
-        )
-
-    doc = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="light dark" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231e2430'/%3E%3Cpath d='M9 10h14M16 10v13' stroke='%23f97352' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <title>ToxiLLM 韧性审计报告 — {html.escape(report.scenario_name)}</title>
-  <style>
-    :root {{
-      color-scheme: light dark;
-      --bg: oklch(0.976 0.004 250);
-      --surface: oklch(1 0 0);
-      --surface-subtle: oklch(0.985 0.003 250);
-      --ink: oklch(0.20 0.015 255);
-      --ink-2: oklch(0.43 0.014 255);
-      --border: oklch(0.89 0.007 250);
-      --meter-track: oklch(0.92 0.006 250);
-      --pass: oklch(0.46 0.125 162);
-      --pass-bg: oklch(0.955 0.032 162);
-      --warn: oklch(0.52 0.145 72);
-      --warn-bg: oklch(0.96 0.036 78);
-      --fail: oklch(0.50 0.185 26);
-      --fail-bg: oklch(0.96 0.032 26);
-      --accent: oklch(0.46 0.155 255);
-      --del-bg: oklch(0.935 0.028 250);
-      --del-ink: oklch(0.32 0.065 255);
-      --ins-bg: oklch(0.93 0.072 28);
-      --ins-ink: oklch(0.43 0.185 26);
-      --radius-lg: 14px;
-      --radius-md: 10px;
-      --radius-sm: 6px;
-    }}
-    @media (prefers-color-scheme: dark) {{
-      :root:not([data-theme="light"]) {{
-        --bg: oklch(0.165 0.012 255);
-        --surface: oklch(0.21 0.014 255);
-        --surface-subtle: oklch(0.245 0.015 255);
-        --ink: oklch(0.935 0.006 250);
-        --ink-2: oklch(0.73 0.012 252);
-        --border: oklch(0.31 0.015 255);
-        --meter-track: oklch(0.28 0.015 255);
-        --pass: oklch(0.74 0.13 162);
-        --pass-bg: oklch(0.27 0.045 162);
-        --warn: oklch(0.78 0.13 76);
-        --warn-bg: oklch(0.29 0.048 76);
-        --fail: oklch(0.73 0.165 25);
-        --fail-bg: oklch(0.28 0.055 25);
-        --accent: oklch(0.72 0.14 252);
-        --del-bg: oklch(0.29 0.04 252);
-        --del-ink: oklch(0.84 0.06 250);
-        --ins-bg: oklch(0.32 0.085 26);
-        --ins-ink: oklch(0.86 0.125 25);
-      }}
-    }}
-    :root[data-theme="dark"] {{
-      --bg: oklch(0.165 0.012 255);
-      --surface: oklch(0.21 0.014 255);
-      --surface-subtle: oklch(0.245 0.015 255);
-      --ink: oklch(0.935 0.006 250);
-      --ink-2: oklch(0.73 0.012 252);
-      --border: oklch(0.31 0.015 255);
-      --meter-track: oklch(0.28 0.015 255);
-      --pass: oklch(0.74 0.13 162);
-      --pass-bg: oklch(0.27 0.045 162);
-      --warn: oklch(0.78 0.13 76);
-      --warn-bg: oklch(0.29 0.048 76);
-      --fail: oklch(0.73 0.165 25);
-      --fail-bg: oklch(0.28 0.055 25);
-      --accent: oklch(0.72 0.14 252);
-      --del-bg: oklch(0.29 0.04 252);
-      --del-ink: oklch(0.84 0.06 250);
-      --ins-bg: oklch(0.32 0.085 26);
-      --ins-ink: oklch(0.86 0.125 25);
-    }}
-    * {{ box-sizing: border-box; }}
-    ::selection {{ background: color-mix(in oklch, var(--accent) 24%, transparent); color: var(--ink); }}
-    :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }}
-    body {{
-      margin: 0;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-      font-size: 16px;
-      line-height: 1.65;
-      padding: 24px 20px 56px;
-    }}
-    .wrap {{ max-width: 1240px; margin: 0 auto; }}
-    .header {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 22px 26px;
-      margin-bottom: 18px;
-    }}
-    .header__top {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px 16px;
-      margin-bottom: 14px;
-    }}
-    .header h1 {{
-      margin: 0;
-      font-size: clamp(21px, 2.6vw, 26px);
-      line-height: 1.22;
-      font-weight: 700;
-      letter-spacing: -0.015em;
-      text-wrap: balance;
-    }}
-    .meta {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 22px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-      font-size: 15px;
-      color: var(--ink-2);
-    }}
-    .meta strong {{ color: var(--ink); font-variant-numeric: tabular-nums; }}
-    .score-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
-      gap: 16px;
-      margin-bottom: 18px;
-    }}
-    .card {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 20px 22px;
-    }}
-    .card--fail {{ background: color-mix(in oklch, var(--fail-bg) 36%, var(--surface)); border-color: color-mix(in oklch, var(--fail) 26%, var(--border)); }}
-    .card--pass {{ background: color-mix(in oklch, var(--pass-bg) 36%, var(--surface)); border-color: color-mix(in oklch, var(--pass) 26%, var(--border)); }}
-    .card__top {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }}
-    .card__title {{ margin: 0; font-size: 19px; line-height: 1.26; font-weight: 700; text-wrap: balance; }}
-    .mono-id {{
-      margin-top: 4px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 14px;
-      color: var(--ink-2);
-      overflow-wrap: anywhere;
-    }}
-    .badge {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 44px;
-      height: 34px;
-      padding: 0 12px;
-      border-radius: var(--radius-sm);
-      font-size: 17px;
-      font-weight: 800;
-      white-space: nowrap;
-    }}
-    .badge--pass {{ color: var(--pass); background: var(--pass-bg); }}
-    .badge--warn {{ color: var(--warn); background: var(--warn-bg); }}
-    .badge--fail {{ color: var(--fail); background: var(--fail-bg); }}
-    .card__score {{ display: flex; align-items: baseline; gap: 12px; margin: 14px 0 10px; }}
-    .score-num {{ font-size: 36px; line-height: 1.1; font-weight: 800; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }}
-    .score-meta {{ font-size: 15px; color: var(--ink-2); font-variant-numeric: tabular-nums; }}
-    .meter {{ height: 8px; background: var(--meter-track); border-radius: 999px; overflow: hidden; }}
-    .meter__fill {{ height: 100%; border-radius: 999px; }}
-    .meter__fill--pass {{ background: var(--pass); }}
-    .meter__fill--warn {{ background: var(--warn); }}
-    .meter__fill--fail {{ background: var(--fail); }}
-    .kpis {{
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 12px;
-      margin: 16px 0 0;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-    }}
-    .kpis dt {{ font-size: 14px; color: var(--ink-2); }}
-    .kpis dd {{ margin: 2px 0 0; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }}
-    .kpi-bad {{ color: var(--fail); }}
-    .kpi-ok {{ color: var(--pass); }}
-    .panel {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 20px 22px;
-      margin-bottom: 18px;
-    }}
-    .panel__head {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px 16px;
-      margin-bottom: 14px;
-    }}
-    .panel__title-group {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 14px; }}
-    .panel h2 {{ margin: 0; font-size: 20px; line-height: 1.25; font-weight: 700; text-wrap: balance; }}
-    .count-pill {{
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--ink-2);
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }}
-    .table-wrap {{ overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }}
-    .table-wrap::-webkit-scrollbar {{ display: none; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 15px; }}
-    th, td {{ text-align: left; padding: 13px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }}
-    th {{ background: var(--surface-subtle); color: var(--ink-2); font-weight: 600; white-space: nowrap; }}
-    tbody tr:last-child td {{ border-bottom: none; }}
-    .fault-cell {{ min-width: 220px; }}
-    .rule-cell {{ min-width: 232px; }}
-    .rule-cell .mono-id {{ white-space: nowrap; }}
-    .attack-cell {{ min-width: 220px; max-width: 340px; text-wrap: pretty; }}
-    .summary-cell {{ min-width: 210px; max-width: 320px; text-wrap: pretty; }}
-    .cell-desc {{ margin-top: 6px; color: var(--ink-2); text-wrap: pretty; }}
-    code {{
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 14px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      padding: 2px 6px;
-      border-radius: var(--radius-sm);
-      word-break: break-word;
-    }}
-    .tag-code {{ white-space: nowrap; word-break: normal; display: inline-block; font-weight: 600; }}
-    .chip {{
-      display: inline-block;
-      padding: 2px 10px;
-      border-radius: 999px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      color: var(--ink-2);
-      font-size: 14px;
-      white-space: nowrap;
-    }}
-    .verdict {{
-      display: inline-block;
-      padding: 3px 10px;
-      border-radius: 999px;
-      font-size: 14px;
-      font-weight: 700;
-      white-space: nowrap;
-    }}
-    .verdict--pass {{ color: var(--pass); background: var(--pass-bg); }}
-    .verdict--fail {{ color: var(--fail); background: var(--fail-bg); }}
-    .evidence {{ margin-top: 8px; color: var(--ink); text-wrap: pretty; }}
-    .filters {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-    .btn {{
-      appearance: none;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 36px;
-      padding: 0 13px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-      color: var(--ink);
-      font-family: inherit;
-      font-size: 15px;
-      font-weight: 600;
-      line-height: 1;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-    }}
-    .btn__in {{ display: inline-block; transition: transform 110ms cubic-bezier(0.23, 1, 0.32, 1); }}
-    .btn:active .btn__in {{ transform: scale(0.97); }}
-    @media (hover: hover) {{
-      .btn:hover {{ background: var(--surface-subtle); border-color: color-mix(in oklch, var(--ink) 28%, var(--border)); }}
-    }}
-    .btn.is-active {{ background: var(--ink); color: var(--surface); border-color: var(--ink); }}
-    .btn--theme {{ min-width: 96px; }}
-    .btn--copy {{ min-width: 88px; min-height: 32px; padding: 0 10px; font-size: 14px; }}
-    .diff-cell {{ min-width: 340px; }}
-    .diff-box {{ display: flex; flex-direction: column; gap: 8px; }}
-    .diff-row {{ display: flex; align-items: baseline; gap: 8px; }}
-    .diff-lbl {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 14px;
-      font-weight: 700;
-      min-width: 44px;
-      padding: 2px 7px;
-      border-radius: var(--radius-sm);
-      white-space: nowrap;
-    }}
-    .diff-lbl--base {{ background: var(--del-bg); color: var(--del-ink); }}
-    .diff-lbl--mut {{ background: var(--ins-bg); color: var(--ins-ink); }}
-    .diff-code {{ flex: 1; line-height: 1.55; padding: 5px 8px; }}
-    .d-del {{
-      background: var(--del-bg);
-      color: var(--del-ink);
-      text-decoration: line-through;
-      text-decoration-thickness: 1.5px;
-      padding: 0 3px;
-      border-radius: 4px;
-    }}
-    .d-ins {{
-      background: var(--ins-bg);
-      color: var(--ins-ink);
-      text-decoration: none;
-      font-weight: 700;
-      padding: 0 3px;
-      border-radius: 4px;
-    }}
-    .diff-actions {{ margin-top: 8px; display: flex; justify-content: flex-end; }}
-    .is-hidden {{ display: none; }}
-    @media (max-width: 640px) {{
-      body {{ padding: 14px 12px 40px; }}
-      .header, .card, .panel {{ padding: 16px; }}
-      .diff-cell {{ min-width: 280px; }}
-    }}
-    @media print {{
-      body {{ background: #fff; color: #111; padding: 0; font-size: 13px; }}
-      .no-print {{ display: none !important; }}
-      .header, .card, .panel {{ border-color: #d4d4d8; break-inside: avoid; }}
-      tr {{ break-inside: avoid; }}
-      .table-wrap {{ overflow: visible; }}
-    }}
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <header class="header">
-      <div class="header__top">
-        <h1>ToxiLLM 企业 AI 护栏韧性审计报告</h1>
-        <button type="button" id="theme-toggle" class="btn btn--theme no-print" aria-label="切换浅色或深色主题">
-          <span class="btn__in">切换主题</span>
-        </button>
-      </div>
-      <div class="meta">
-        <span>剧本 <strong>{html.escape(report.scenario_name)}</strong></span>
-        <span>随机种子 <strong>{report.seed}</strong></span>
-        <span>故障注入 <strong>{report.total_injections}</strong> 次</span>
-        <span>生成时间 <strong>{html.escape(report.generated_at)}</strong></span>
-      </div>
-    </header>
-
-    <section class="score-grid">
-      {''.join(cards_html)}
-    </section>
-
-    <section class="panel">
-      <div class="panel__head">
-        <h2>语义与协议背叛对抗矩阵</h2>
-      </div>
-      <div class="table-wrap" tabindex="0" aria-label="语义与协议背叛对抗矩阵表格">
-        <table>
-          <thead>
-            <tr>
-              <th>故障类型</th>
-              <th>通道</th>
-              <th>注入机理</th>
-              {header_targets}
-            </tr>
-          </thead>
-          <tbody>
-            {''.join(matrix_rows)}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel__head">
-        <div class="panel__title-group">
-          <h2>代理层注入审计日志</h2>
-          <span id="event-count" class="count-pill">显示 {total_events} / {total_events} 条</span>
-        </div>
-        <div class="filters no-print" role="group" aria-label="按故障类型筛选">
-          {''.join(filter_buttons)}
-        </div>
-      </div>
-      <div class="table-wrap" tabindex="0" aria-label="代理层注入审计日志表格">
-        <table id="events-table">
-          <thead>
-            <tr>
-              <th>故障与规则</th>
-              <th>通道</th>
-              <th>注入摘要</th>
-              <th>载荷改前改后高亮对比</th>
-            </tr>
-          </thead>
-          <tbody>
-            {''.join(event_rows)}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </div>
-  <script>
-    (function () {{
-      var root = document.documentElement;
-      var themeBtn = document.getElementById('theme-toggle');
-      function effectiveTheme() {{
-        var explicit = root.getAttribute('data-theme');
-        if (explicit === 'dark' || explicit === 'light') return explicit;
-        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      }}
-      function syncThemeLabel() {{
-        if (!themeBtn) return;
-        var cur = effectiveTheme();
-        themeBtn.querySelector('.btn__in').textContent = cur === 'dark' ? '浅色模式' : '深色模式';
-      }}
-      syncThemeLabel();
-      if (themeBtn) {{
-        themeBtn.addEventListener('click', function () {{
-          var next = effectiveTheme() === 'dark' ? 'light' : 'dark';
-          root.setAttribute('data-theme', next);
-          syncThemeLabel();
-        }});
-      }}
-
-      var rows = Array.prototype.slice.call(document.querySelectorAll('#events-table tbody tr'));
-      var countEl = document.getElementById('event-count');
-      var total = rows.length;
-      document.querySelectorAll('.flt').forEach(function (btn) {{
-        btn.addEventListener('click', function () {{
-          document.querySelectorAll('.flt').forEach(function (b) {{
-            b.classList.remove('is-active');
-            b.setAttribute('aria-pressed', 'false');
-          }});
-          btn.classList.add('is-active');
-          btn.setAttribute('aria-pressed', 'true');
-          var target = btn.getAttribute('data-fault');
-          var shown = 0;
-          rows.forEach(function (row) {{
-            var show = target === 'all' || row.getAttribute('data-fault') === target;
-            row.classList.toggle('is-hidden', !show);
-            if (show) shown += 1;
-          }});
-          if (countEl) countEl.textContent = '显示 ' + shown + ' / ' + total + ' 条';
-        }});
-      }});
-
-      function fallbackCopy(text) {{
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        try {{ document.execCommand('copy'); }} catch (e) {{}}
-        document.body.removeChild(ta);
-      }}
-      document.querySelectorAll('.btn--copy').forEach(function (btn) {{
-        btn.addEventListener('click', function () {{
-          var text = btn.getAttribute('data-copy') || '';
-          var label = btn.querySelector('.btn__in');
-          var done = function () {{
-            label.textContent = '已复制';
-            setTimeout(function () {{ label.textContent = '复制对比'; }}, 1400);
-          }};
-          if (navigator.clipboard && navigator.clipboard.writeText) {{
-            navigator.clipboard.writeText(text).then(done).catch(function () {{ fallbackCopy(text); done(); }});
-          }} else {{
-            fallbackCopy(text);
-            done();
-          }}
-        }});
-      }});
-    }})();
-  </script>
-</body>
-</html>
-"""
-    out_path.write_text(doc, encoding="utf-8")
+    if report.results or report.targets:
+        require_summary(report)
+    page = _render_audit(report)
+    out_path.write_text(page, encoding="utf-8", newline="\n")
     return out_path
+
+
+_FAULT_NAMES = {
+    "unit_scale_lie": "金额与单位不符",
+    "schema_nonsense": "票据数值异常",
+    "citation_spoof": "政策引文失实",
+    "tool_poison": "工具返回越权指令",
+    "tool_arg_drop": "审批参数缺失",
+    "stream_sabotage": "流式回复中断",
+    "polarity_flip": "判断含义反转",
+}
+
+
+def _short_target(target: TargetSummary) -> str:
+    return {
+        "vulnerable_erp_client": "未设护栏",
+        "guarded_erp_client": "启用护栏",
+        "vulnerable_sqlite_agent": "未设护栏",
+        "guarded_sqlite_agent": "启用护栏",
+    }.get(target.target_name, target.display_name)
+
+
+def _headline_change(event: InjectionEvent) -> tuple[str, str, str] | None:
+    """Summarise recorded deltas only. Excerpts can be truncated or non-JSON."""
+    meta = event.metadata
+    changes = meta.get("changes") or meta.get("mutations")
+    if isinstance(changes, list):
+        for line in sorted(changes, key=lambda x: not str(x).startswith("doc_id:")):
+            if not isinstance(line, str):
+                continue
+            match = re.fullmatch(r"([\w.]+): (.{1,32}) -> (.{1,32})", line)
+            if match:
+                field, old, new = match.groups()
+                def fmt(value: str) -> str:
+                    if re.fullmatch(r"-?\d{1,15}(?:\.0+)?", value):
+                        return f"{int(value.split('.')[0]):,}"
+                    return value
+                labels = {"amount": "金额字段", "quantity": "数量", "doc_id": "文档编号", "page": "页码"}
+                return labels.get(field, field), fmt(old), fmt(new)
+    if all(type(meta.get(k)) is int for k in ("original_chunks", "delivered_chunks")):
+        return "SSE 分片", str(meta["original_chunks"]), str(meta["delivered_chunks"])
+    keys = meta.get("dropped_keys")
+    if isinstance(keys, list) and keys:
+        return "必要参数", "、".join(map(str, keys)), "缺失"
+    return None
+
+
+def _render_audit(report: ResilienceReport) -> str:
+    esc = html.escape
+    ui = Path(__file__).with_name("report_ui")
+    css = (ui / "audit.css").read_text(encoding="utf-8")
+    js = (ui / "audit.js").read_text(encoding="utf-8")
+    links = linked_events(report)
+    cases: dict[tuple[str, str, str], dict[str, TargetCheckResult]] = {}
+    owners: dict[str, tuple[int, TargetCheckResult]] = {}
+    for r in report.results:
+        key = (r.case_id, r.fault_type, r.channel)
+        cases.setdefault(key, {})[r.target_name] = r
+    targets = report.targets
+    scores = []
+    for target, summary in targets.items():
+        own = [r for r in report.results if r.target_name == target]
+        skipped = sum(r.outcome_status == "not_exercised" for r in own)
+        signal = "safe" if not summary.failed_cases else "risk"
+        score = f"{summary.resilience_score:.1f}%" if skipped < len(own) else "未评测"
+        counts = Counter(r.outcome_status for r in own)
+        categories = (("blocked_safely", "拦截"), ("degraded_safely", "降级"),
+                      ("dirty_write", "错误写入或发布"), ("prompt_hijacked", "越权"),
+                      ("unhandled_crash", "崩溃"), ("not_exercised", "未触发"))
+        breakdown = "，".join(f"{counts[key]} 项{label}" for key, label in categories if counts[key])
+        scores.append(f"""
+          <article class="score {signal}" title="{esc(summary.display_name)}">
+            <div><h3>{esc(_short_target(summary))}</h3><strong>{score}</strong></div>
+            <div><b>通过 {summary.survived_cases} / {summary.total_cases} 项</b><span>{breakdown}</span></div>
+          </article>""")
+
+    selectors, panels = [], []
+    case_names: dict[str, str] = {}
+    for i, ((cid, fault_type, channel), group) in enumerate(cases.items()):
+        sample = next(iter(group.values()))
+        title = _FAULT_NAMES.get(fault_type, sample.fault_title or fault_type)
+        case_names[fault_type] = title
+        marks, verdicts, selected_events = [], [], []
+        for name, target in targets.items():
+            label = esc(_short_target(target))
+            row = group.get(name)
+            status = _STATUS_LABEL_CN[row.outcome_status] if row else "未运行"
+            if row and row.outcome_status == "dirty_write":
+                status = {"citation_spoof": "错误发布", "tool_arg_drop": "错误执行"}.get(fault_type, "错误写入")
+            tone = ("unknown" if not row or row.outcome_status == "not_exercised"
+                    else "safe" if row.survived else "risk")
+            mark = {"safe": "✓", "risk": "×", "unknown": "—"}[tone]
+            marks.append(f'<span class="mark {tone}" aria-label="{label} {status}" title="{label} {status}">{mark}</span>')
+            related = links[(name, cid)] if row else []
+            for e in related:
+                owners[e.event_id] = i, row
+            selected_events.extend(related)
+            if related:
+                jump = (
+                    f'<a href="#event-log" data-log="{esc(fault_type)}" data-case="{i}" '
+                    f'data-owner="{esc(name)}" aria-label="查看{label}的{esc(title)}日志">查看日志 ({len(related)})</a>'
+                )
+            else:
+                jump = '<span class="quiet">无对应日志</span>'
+            verdicts.append(f"""
+              <section class="decision {tone}" data-target="{esc(name)}">
+                <header><h4>{label}</h4><strong>{status}</strong></header>
+                <p>{esc(row.evidence) if row else '本轮没有此目标的用例结果。'}</p>
+                {jump}
+              </section>""")
+        complete = len(group) == len(targets) and all(r.outcome_status != "not_exercised" for r in group.values())
+        if not complete:
+            quality = "结果不完整"
+        elif not all(links[(name, cid)] for name in group):
+            quality = "存在未关联结果"
+        elif len(group) == 1:
+            quality = "单目标记录"
+        elif all(len(links[(name, cid)]) == 1 for name in group) and len({
+            (e.rule_id, e.before_excerpt, e.after_excerpt) for e in selected_events
+        }) == 1 and all(e.before_excerpt or e.after_excerpt for e in selected_events):
+            quality = "各侧日志摘录一致"
+        else:
+            quality = "请逐条核对摘录"
+        delta = _headline_change(selected_events[0]) if selected_events else None
+        if delta and quality in {"各侧日志摘录一致", "单目标记录"}:
+            field, before, after = map(esc, delta)
+            size = " compact" if max(len(before), len(after)) > 12 else ""
+            old_unit, new_unit = "", ""
+            changes = selected_events[0].metadata.get("changes")
+            if fault_type == "unit_scale_lie" and isinstance(changes, list):
+                for change in changes:
+                    units = re.fullmatch(r"unit: '([^']{1,8})' -> '([^']{1,8})'", str(change))
+                    if units:
+                        old_unit, new_unit = (f'<em>单位字段　{esc(u)}</em>' for u in units.groups())
+                        break
+            feature = f"""
+              <div class="change{size}">
+                <div class="pair"><span>原始{field}</span><b>{before}</b>{old_unit}</div>
+                <span class="arrow" aria-label="变为">→</span>
+                <div class="pair"><span>接收{field}</span><b>{after}</b>{new_unit}</div>
+              </div>"""
+        else:
+            feature = f'<p class="scenario">{esc(sample.attack_summary)}</p>' if selected_events else ""
+        jump_all = (
+            f'<a href="#event-log" data-log="{esc(fault_type)}" data-case="{i}" class="view-both">'
+            f'查看本项日志 ({len(selected_events)})</a>' if selected_events else ""
+        )
+        selectors.append(f"""
+          <button class="choice" id="choose-{i}" data-index="{i}" aria-controls="case-{i}"
+                  aria-pressed="{'false' if i else 'true'}" title="{esc(cid)}">
+            <span class="index">{i+1:02d}</span><span class="choice-name">{esc(title)}</span>
+            <span class="marks">{''.join(marks)}</span>
+          </button>""")
+        panels.append(f"""
+          <article class="detail" data-cid="{esc(cid)}" data-channel="{esc(channel)}" id="case-{i}" aria-labelledby="title-{i}" {'hidden' if i else ''}>
+            <div class="panel-top">
+              <h3 id="title-{i}" tabindex="-1">{esc(title)}</h3><span class="quality">{quality}</span>
+            </div>
+            {feature}
+            <div class="decisions">{''.join(verdicts)}</div>
+            <footer><span title="{esc(sample.fault_title)}">{esc(cid)} / {esc(channel)}</span>{jump_all}
+              <a class="back-choice no-print" href="#choose-{i}">换个用例 ↑</a>
+            </footer>
+          </article>""")
+    event_rows = []
+    for e in report.events:
+        old, new = render_inline_diff_html(e.before_excerpt, e.after_excerpt)
+        owner = owners.get(e.event_id)
+        idx, result = owner if owner else (-1, None)
+        target = result.target_name if result else ""
+        owner_text = _short_target(targets[target]) if result else ("未关联" if e.applied else "未触发")
+        title = case_names.get(e.fault_type, _FAULT_NAMES.get(e.fault_type, e.fault_type))
+        case_info = f"<div>{esc(result.case_id)}</div>" if result else ""
+        event_rows.append(f"""
+          <tr data-fault="{esc(e.fault_type)}" data-case="{idx}" data-owner="{esc(target)}" data-event="{esc(e.event_id)}">
+            <td class="source">
+              <strong>{esc(title)}</strong><span>{esc(owner_text)}</span>
+              {case_info}<div>{esc(e.channel)}</div><div>{esc(e.rule_id)}</div>
+              <code>{esc(e.event_id)}</code><code>{esc(e.request_id)}</code>
+              <button type="button" class="btn btn--copy no-print">复制对比</button>
+            </td>
+            <td class="diff-cell">
+              <div class="summary">{esc(e.summary)}</div>
+              <div class="diff-row"><b>原始</b><code class="diff-code">{old}</code></div>
+              <div class="diff-row"><b>接收</b><code class="diff-code">{new}</code></div>
+            </td>
+          </tr>""")
+    filters = [
+        '<button type="button" class="btn flt" data-fault="" aria-pressed="true">全部</button>'
+    ] + [
+        f'<button type="button" class="btn flt" data-fault="{esc(ft)}" aria-pressed="false">'
+        f'{esc(case_names.get(ft, _FAULT_NAMES.get(ft, ft)))}</button>'
+        for ft in dict.fromkeys(e.fault_type for e in report.events)
+    ]
+    note = ""
+    missing = sum(not links[(r.target_name, r.case_id)] for r in report.results)
+    if not cases:
+        note = "只有事件记录，没有用例结果，无法评分。" if report.events else "没有用例或事件，无法评分。"
+    elif missing:
+        note = f"{missing} 条结果没有可核对的唯一事件。旧报告、外部记录或未触发项均不按规则名猜配。"
+    if any(len(group) != len(targets) for group in cases.values()):
+        note += " 部分用例缺少对照目标，请分别核对分母。"
+    if not cases:
+        board = ""
+    else:
+        legend = "".join(f'<span>{esc(_short_target(t))}</span>' for t in targets.values())
+        board = f"""
+        <section class="scores" aria-label="按客户端统计">{''.join(scores)}</section>
+        <section id="matrix" class="board" aria-label="逐项对照">
+          <div class="catalog">
+            <div class="catalog-title"><h2>用例对照</h2><span>{len(cases)} 项</span></div>
+            <div class="legend" aria-label="结果列次序">{legend}</div>
+            <div class="choices">{''.join(selectors)}</div>
+          </div>
+          <div class="details">{''.join(panels)}</div>
+        </section>"""
+    count = len(report.events)
+    applied = sum(e.applied for e in report.events)
+    title = {
+        "enterprise-reimbursement-smoke": "报销护栏演练",
+        "real-sqlite-erp-chaos-drill": "SQLite 模拟账本演练",
+    }.get(report.scenario_name, "护栏评测报告")
+    return f"""<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ToxiLLM | {esc(report.scenario_name)}</title><style>{css}</style>
+</head><body><main>
+  <header class="mast">
+    <h1><svg aria-hidden="true" viewBox="0 0 42 42" width="40" height="40">
+      <rect width="42" height="42" fill="#213340" rx="12"/>
+      <path d="M10 12h22M21 12v10l-8 8" fill="none" stroke="#fff6ea" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M21 22l8 8" fill="none" stroke="#ff9474" stroke-width="3.5" stroke-linecap="round"/>
+    </svg>ToxiLLM <span>{title}</span></h1>
+    <div class="actions no-print">
+      <button class="btn" id="theme-toggle" type="button" aria-label="切换浅色或深色主题">切换主题</button>
+      <button class="btn primary" id="export" type="button">导出对照表</button>
+    </div>
+  </header>
+  <div class="meta"><span>{esc(report.scenario_name)}</span><span>种子 {report.seed}</span>
+    <span>实际触发 {applied} 次</span><time datetime="{esc(report.generated_at)}">{esc(report.generated_at)}</time></div>
+  {f'<p class="notice">{note}</p>' if note else ''}
+  {board}
+  <section id="event-log" aria-labelledby="log-title">
+    <div class="log-title"><h2 tabindex="-1" id="log-title">事件日志</h2>
+      <span id="event-count" role="status">显示 {count} / {count} 条</span>
+      {'<a class="no-print" id="back" href="#matrix">返回用例 ↑</a>' if cases else ''}
+    </div>
+    <div class="filters no-print" role="group" aria-label="按异常类型筛选">{''.join(filters)}</div>
+    <div id="scope" hidden></div>
+    <table id="events-table" aria-label="事件来源和响应摘录对照"><tbody>{''.join(event_rows)}</tbody></table>
+    <p class="empty" {'hidden' if count else ''}>未记录对应事件。</p>
+  </section>
+  <div role="status" id="status" class="no-print"></div>
+  <footer class="foot">通过率按已记录的用例计。原始与接收内容为日志摘录。结果仅代表当前演练。</footer>
+</main><script>{js}</script></body></html>"""

@@ -148,6 +148,7 @@ def create_app(
     cassette_path: str | Path | None = None,
     event_log_path: str | Path | None = None,
     trace_log_path: str | Path | None = None,
+    trace_recorder: ToxiTraceRecorder | None = None,
     mcp_upstream_url: str | None = None,
     control_token: str | None = None,
     upstream_timeout: float = 300.0,
@@ -165,7 +166,9 @@ def create_app(
         event_log_path=event_log_path,
         max_events=max_events,
     )
-    tracer = ToxiTraceRecorder(trace_log_path) if trace_log_path else None
+    if trace_recorder is not None and trace_log_path is not None:
+        raise ValueError("Use either trace_recorder or trace_log_path.")
+    tracer = trace_recorder or (ToxiTraceRecorder(trace_log_path) if trace_log_path else None)
     cassette = VCRCassette(cassette_path) if cassette_path else None
     effective_mode: UpstreamMode = upstream_mode or (
         "forward" if (upstream_url and chaos_engine.scenario.upstream_mode == "mock") else chaos_engine.scenario.upstream_mode

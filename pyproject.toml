@@ -42,8 +42,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+drill = ["openai>=1.30.0"]
 pytest = ["pytest>=8.0.0"]
-dev = ["pytest>=8.0.0", "build>=1.2.0"]
+all = ["openai>=1.30.0", "pytest>=8.0.0"]
+dev = ["openai>=1.30.0", "pytest>=8.0.0", "build>=1.2.0"]
 
 [project.urls]
 Homepage = "https://github.com/Ansel-Poiesis/toxillm"
@@ -61,4 +63,5 @@ toxillm = "toxillm.pytest_plugin"
 include = ["toxillm*", "chaos_llm*"]
 
 [tool.setuptools.package-data]
+"toxillm" = ["report_ui/*.css", "report_ui/*.js"]
 "toxillm.demos" = ["*.yaml"]

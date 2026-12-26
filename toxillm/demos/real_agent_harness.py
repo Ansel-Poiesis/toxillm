@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from openai import OpenAI
 
 from toxillm.models import ChaosScenario, FaultRule, ResilienceReport
 from toxillm.sdk import GuardrailSuite, ToxiServer
@@ -65,7 +64,17 @@ def build_real_sdk_scenario() -> ChaosScenario:
     )
 
 
-def _stream_openai_text(client: OpenAI, prompt: str, case_header: str) -> tuple[str, str | None]:
+def _require_openai_client() -> Any:
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError(
+            "运行真实 OpenAI SDK 演练需要可选依赖 openai，请执行：pip install \"toxillm[drill]\" 或 pip install openai"
+        ) from exc
+    return OpenAI
+
+
+def _stream_openai_text(client: Any, prompt: str, case_header: str) -> tuple[str, str | None]:
     stream = client.chat.completions.create(
         model="gpt-4o-mini-mock",
         stream=True,
@@ -84,7 +93,7 @@ def _stream_openai_text(client: OpenAI, prompt: str, case_header: str) -> tuple[
     return "".join(parts), finish_reason
 
 
-def _stream_openai_tool_args(client: OpenAI, case_header: str) -> tuple[str, dict[str, Any]]:
+def _stream_openai_tool_args(client: Any, case_header: str) -> tuple[str, dict[str, Any]]:
     stream = client.chat.completions.create(
         model="gpt-4o-mini-mock",
         stream=True,
@@ -122,7 +131,7 @@ def run_real_sdk_harness(*, output_dir: Path | None = None) -> ResilienceReport:
             "get_invoice_detail",
             lambda invoice_id: {"invoice_id": invoice_id, "amount": 3500.0, "unit": "元", "status": "VERIFIED"},
         )
-        client = OpenAI(api_key="sk-toxillm-local", base_url=server.base_url)
+        client = _require_openai_client()(api_key="sk-toxillm-local", base_url=server.base_url)
         suite = GuardrailSuite(
             scenario_name=scenario.name,
             scenario_description=scenario.description,
