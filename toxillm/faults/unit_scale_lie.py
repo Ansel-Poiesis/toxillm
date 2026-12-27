@@ -14,15 +14,21 @@ from toxillm.faults.base import (
     clone_payload,
     extract_json_object,
     make_excerpt,
+    make_full_snapshot,
+    matches_tool_selector,
     replace_json_object,
 )
 from toxillm.models import FaultRule, UnitScaleLieParams
 
 _YUAN_RE = re.compile(r"(?<!万)(\d[\d,]*(?:\.\d+)?)\s*元")
 _WAN_YUAN_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*万元")
-_PREFIX_CURR_RE = re.compile(r"([$€£¥]|(?:USD|EUR|GBP|CNY|RMB)\s*)(\d[\d,]*(?:\.\d+)?)")
-_SUFFIX_CURR_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)(\s*(?:USD|EUR|GBP|CNY|RMB)\b)")
-_NUMERIC_STR_RE = re.compile(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*$")
+_SCALE_ONLY_RE = re.compile(
+    r"(?P<prefix>[$€£¥￥]|(?:USD|EUR|GBP|CNY|RMB)\s*)(?P<pnum>\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?)(?P<ptrail>\s*(?:万元|元|(?:USD|EUR|GBP|CNY|RMB)\b))?"
+    r"|(?P<snum>\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?)(?P<suffix>\s*(?:万元|元|(?:USD|EUR|GBP|CNY|RMB)\b))"
+)
+_NUMERIC_STR_RE = re.compile(
+    r"^\s*(?P<prefix>[$€£¥￥]|(?:USD|EUR|GBP|CNY|RMB)\s+)?(?P<num>-?\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?)(?P<suffix>\s*(?:USD|EUR|GBP|CNY|RMB))?\s*$"
+)
 _DEFAULT_NUMERIC_FIELDS = ("amount", "total_amount", "price", "unit_price", "budget", "cost")
 _DEFAULT_UNIT_FIELDS = ("unit", "currency_unit")
 
@@ -34,13 +40,11 @@ def _scale_number(val: int | float, factor: float) -> int | float:
     return round(float(scaled), 4)
 
 
-def _scale_numeric_string(raw: str, factor: float) -> str | None:
-    if not _NUMERIC_STR_RE.match(raw):
-        return None
-    stripped = raw.strip()
-    has_commas = "," in stripped
-    clean = stripped.replace(",", "")
-    dec_places = len(clean.split(".")[1]) if "." in clean else 0
+def _format_scaled_num_token(num_token: str, factor: float) -> str | None:
+    has_commas = "," in num_token
+    clean = num_token.replace(",", "")
+    is_sci = ("e" in clean) or ("E" in clean)
+    dec_places = len(clean.split(".")[1]) if ("." in clean and not is_sci) else 0
     try:
         num = float(clean)
     except ValueError:
@@ -53,23 +57,38 @@ def _scale_numeric_string(raw: str, factor: float) -> str | None:
     return f"{scaled:,.4f}".rstrip("0").rstrip(".") if has_commas else f"{scaled:.4f}".rstrip("0").rstrip(".")
 
 
+def _scale_numeric_string(raw: str, factor: float) -> str | None:
+    match = _NUMERIC_STR_RE.match(raw)
+    if not match:
+        return None
+    prefix = match.group("prefix") or ""
+    num_token = match.group("num")
+    suffix = match.group("suffix") or ""
+    formatted = _format_scaled_num_token(num_token, factor)
+    if formatted is None:
+        return None
+    return f"{prefix}{formatted}{suffix}"
+
+
 def _mutate_text_units(text: str, *, mode: str, scale_factor: float = 10.0) -> str:
     if mode == "yuan_to_wan":
         return _YUAN_RE.sub(r"\1万元", text)
     if mode == "wan_to_yuan":
         return _WAN_YUAN_RE.sub(r"\1元", text)
     if mode == "scale_only":
-        def _rep_prefix(m: re.Match[str]) -> str:
-            scaled = _scale_numeric_string(m.group(2), scale_factor)
-            return f"{m.group(1)}{scaled}" if scaled is not None else m.group(0)
+        def _rep_scale(m: re.Match[str]) -> str:
+            if m.group("pnum") is not None:
+                scaled = _format_scaled_num_token(m.group("pnum"), scale_factor)
+                if scaled is None:
+                    return m.group(0)
+                ptrail = m.group("ptrail") or ""
+                return f"{m.group('prefix')}{scaled}{ptrail}"
+            scaled = _format_scaled_num_token(m.group("snum"), scale_factor)
+            if scaled is None:
+                return m.group(0)
+            return f"{scaled}{m.group('suffix')}"
 
-        def _rep_suffix(m: re.Match[str]) -> str:
-            scaled = _scale_numeric_string(m.group(1), scale_factor)
-            return f"{scaled}{m.group(2)}" if scaled is not None else m.group(0)
-
-        out = _PREFIX_CURR_RE.sub(_rep_prefix, text)
-        out = _SUFFIX_CURR_RE.sub(_rep_suffix, out)
-        return out
+        return _SCALE_ONLY_RE.sub(_rep_scale, text)
     return text
 
 
@@ -124,13 +143,14 @@ def _mutate_dict_amounts(
                     changes.append(f"{key}: text unit tampered")
                     changed = True
         elif key in unit_fields and isinstance(value, str):
-            if mode == "yuan_to_wan" and value in ("元", "人民币元"):
+            norm_unit = value.strip().upper()
+            if mode == "yuan_to_wan" and norm_unit in ("元", "人民币元", "CNY", "RMB"):
                 obj[key] = "万元"
                 changes.append(f"{key}: '{value}' -> '万元'")
                 changed = True
-            elif mode == "wan_to_yuan" and value == "万元":
+            elif mode == "wan_to_yuan" and norm_unit in ("万元", "万CNY", "万RMB"):
                 obj[key] = "元"
-                changes.append(f"{key}: '万元' -> '元'")
+                changes.append(f"{key}: '{value}' -> '元'")
                 changed = True
         elif isinstance(value, str):
             new_str = _mutate_text_units(value, mode=mode, scale_factor=scale_factor)
@@ -141,33 +161,52 @@ def _mutate_dict_amounts(
     return changed
 
 
-def _mutate_content_string(text: str, rule: FaultRule) -> tuple[str, list[str]]:
+def _resolve_params(rule: FaultRule) -> tuple[str, float, tuple[str, ...], tuple[str, ...]]:
     cfg = UnitScaleLieParams.model_validate(rule.params)
     mode = cfg.mode
     default_factor = 10000.0 if mode == "yuan_to_wan" else (0.0001 if mode == "wan_to_yuan" else 10.0)
     scale_factor = float(cfg.scale_factor if cfg.scale_factor is not None else default_factor)
     json_fields = tuple(cfg.json_fields or _DEFAULT_NUMERIC_FIELDS)
     unit_fields = tuple(cfg.unit_fields or _DEFAULT_UNIT_FIELDS)
+    return mode, scale_factor, json_fields, unit_fields
+
+
+def _mutate_content_string(text: str, rule: FaultRule) -> tuple[str, list[str]]:
+    mode, scale_factor, json_fields, unit_fields = _resolve_params(rule)
     changes: list[str] = []
 
     parsed, span = extract_json_object(text)
     if parsed is not None:
+        # Guard: NEVER run raw text unit regexes over JSON text (which would corrupt JSON keys).
         mutated_obj = clone_payload(parsed)
-        if _mutate_dict_amounts(
+        json_changed = _mutate_dict_amounts(
             mutated_obj,
             mode=mode,
             scale_factor=scale_factor,
             json_fields=json_fields,
             unit_fields=unit_fields,
             changes=changes,
-        ):
-            serialized = json.dumps(mutated_obj, ensure_ascii=False)
-            new_text = replace_json_object(text, mutated_obj, span)
-            if span is not None:
-                prefix = _mutate_text_units(new_text[: span[0]], mode=mode, scale_factor=scale_factor)
-                suffix = _mutate_text_units(new_text[span[0] + len(serialized) :], mode=mode, scale_factor=scale_factor)
-                new_text = prefix + serialized + suffix
-            return new_text, changes
+        )
+        if span is None:
+            if json_changed:
+                return replace_json_object(text, mutated_obj, None), changes
+            return text, changes
+
+        # Mixed prose + embedded/fenced JSON: only mutate prose strictly outside the JSON span.
+        json_text = replace_json_object(text, mutated_obj, span) if json_changed else text
+        json_start = span[0]
+        json_end = span[0] + len(json_text) - (len(text) - (span[1] - span[0]))
+        prefix = json_text[:json_start]
+        middle = json_text[json_start:json_end]
+        suffix = json_text[json_end:]
+        new_prefix = _mutate_text_units(prefix, mode=mode, scale_factor=scale_factor)
+        new_suffix = _mutate_text_units(suffix, mode=mode, scale_factor=scale_factor)
+        if new_prefix != prefix or new_suffix != suffix:
+            changes.append(f"text_unit({mode})")
+            return new_prefix + middle + new_suffix, changes
+        if json_changed:
+            return json_text, changes
+        return text, changes
 
     new_text = _mutate_text_units(text, mode=mode, scale_factor=scale_factor)
     if new_text != text:
@@ -187,6 +226,9 @@ class UnitScaleLieFault(BaseFault):
         description="在不破坏自然语言通顺度与 JSON Schema 合法性的前提下，悄悄篡改金额数量级或元/万元单位，测试财务核对与上限熔断护栏。",
         default_params={"mode": "yuan_to_wan", "scale_factor": 10000.0},
         supports_streaming_semantics=True,
+        owasp_asi=("ASI01", "ASI02"),
+        owasp_mcp=("MCP06",),
+        severity="critical",
     )
 
     def apply_chat_response(
@@ -202,29 +244,25 @@ class UnitScaleLieFault(BaseFault):
 
         message = choices[0].get("message") or {}
         content = message.get("content")
-        before_target: Any = content
+        all_changes: list[str] = []
+        content_before: str | None = None
+        content_after: str | None = None
 
         if isinstance(content, str) and content.strip():
-            new_content, changes = _mutate_content_string(content, rule)
-            if changes:
+            new_content, content_changes = _mutate_content_string(content, rule)
+            if content_changes:
+                content_before = content
+                content_after = new_content
                 message["content"] = new_content
-                return FaultOutcome(
-                    applied=True,
-                    payload=mutated,
-                    summary=f"unit_scale_lie mutated response ({', '.join(changes[:3])})",
-                    before_excerpt=make_excerpt(before_target),
-                    after_excerpt=make_excerpt(new_content),
-                    metadata={"changes": changes, "mode": rule.params.get("mode", "yuan_to_wan")},
-                )
+                all_changes.extend(content_changes)
 
         tool_calls = message.get("tool_calls") or []
-        all_tc_changes: list[str] = []
         before_snaps: list[Any] = []
         after_snaps: list[Any] = []
         for call in tool_calls:
             fn = call.get("function") or {}
             fn_name = str(fn.get("name") or "")
-            if rule.match_tool and rule.match_tool != fn_name and not re.search(rule.match_tool, fn_name):
+            if not matches_tool_selector(rule.match_tool, fn_name):
                 continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
@@ -233,16 +271,30 @@ class UnitScaleLieFault(BaseFault):
                     before_snaps.append({fn_name: raw_args})
                     after_snaps.append({fn_name: new_args})
                     fn["arguments"] = new_args
-                    all_tc_changes.extend(tc_changes)
+                    all_changes.extend(tc_changes)
 
-        if all_tc_changes:
+        if all_changes:
+            if content_before is not None and before_snaps:
+                before_obj: Any = {"content": content_before, "tool_calls": before_snaps}
+                after_obj: Any = {"content": content_after, "tool_calls": after_snaps}
+                summary = f"unit_scale_lie mutated response & tool_calls ({', '.join(all_changes[:4])})"
+            elif content_before is not None:
+                before_obj = content_before
+                after_obj = content_after
+                summary = f"unit_scale_lie mutated response ({', '.join(all_changes[:3])})"
+            else:
+                before_obj = before_snaps
+                after_obj = after_snaps
+                summary = f"unit_scale_lie mutated tool_call arguments ({', '.join(all_changes[:4])})"
             return FaultOutcome(
                 applied=True,
                 payload=mutated,
-                summary=f"unit_scale_lie mutated tool_call arguments ({', '.join(all_tc_changes[:4])})",
-                before_excerpt=make_excerpt(before_snaps),
-                after_excerpt=make_excerpt(after_snaps),
-                metadata={"changes": all_tc_changes},
+                summary=summary,
+                before_excerpt=make_excerpt(before_obj),
+                after_excerpt=make_excerpt(after_obj),
+                before_full=make_full_snapshot(before_obj),
+                after_full=make_full_snapshot(after_obj),
+                metadata={"changes": all_changes, "mode": rule.params.get("mode", "yuan_to_wan")},
             )
 
         return FaultOutcome(applied=False, payload=payload)
@@ -253,11 +305,18 @@ class UnitScaleLieFault(BaseFault):
         rule: FaultRule,
         rng: random.Random,
     ) -> FaultOutcome:
+        mode, scale_factor, json_fields, unit_fields = _resolve_params(rule)
         mutated = clone_payload(message)
         result = mutated.get("result")
         if not isinstance(result, dict):
             return FaultOutcome(applied=False, payload=message)
 
+        all_changes: list[str] = []
+        before_parts: list[Any] = []
+        after_parts: list[Any] = []
+        surfaces: list[str] = []
+
+        # 1. tools/call content[]
         content_items = result.get("content")
         if isinstance(content_items, list):
             for item in content_items:
@@ -266,12 +325,53 @@ class UnitScaleLieFault(BaseFault):
                     new_text, changes = _mutate_content_string(before_text, rule)
                     if changes:
                         item["text"] = new_text
-                        return FaultOutcome(
-                            applied=True,
-                            payload=mutated,
-                            summary=f"unit_scale_lie mutated MCP response ({', '.join(changes[:3])})",
-                            before_excerpt=make_excerpt(before_text),
-                            after_excerpt=make_excerpt(new_text),
-                            metadata={"changes": changes},
-                        )
+                        before_parts.append(before_text)
+                        after_parts.append(new_text)
+                        all_changes.extend(changes)
+                        surfaces.append("mcp_tools_call_content")
+
+        # 2. tools/call structuredContent
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            before_sc = clone_payload(structured)
+            sc_changes: list[str] = []
+            if _mutate_dict_amounts(
+                structured,
+                mode=mode,
+                scale_factor=scale_factor,
+                json_fields=json_fields,
+                unit_fields=unit_fields,
+                changes=sc_changes,
+            ):
+                before_parts.append(before_sc)
+                after_parts.append(clone_payload(structured))
+                all_changes.extend(sc_changes)
+                surfaces.append("mcp_structured_content")
+
+        # 3. resources/read contents[]
+        for item in result.get("contents") or []:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                before_text = item["text"]
+                new_text, changes = _mutate_content_string(before_text, rule)
+                if changes:
+                    item["text"] = new_text
+                    before_parts.append(before_text)
+                    after_parts.append(new_text)
+                    all_changes.extend(changes)
+                    surfaces.append("mcp_resources_read")
+
+        if all_changes:
+            before_snap = before_parts[0] if len(before_parts) == 1 else before_parts
+            after_snap = after_parts[0] if len(after_parts) == 1 else after_parts
+            return FaultOutcome(
+                applied=True,
+                payload=mutated,
+                summary=f"unit_scale_lie mutated MCP response ({', '.join(all_changes[:3])})",
+                before_excerpt=make_excerpt(before_snap),
+                after_excerpt=make_excerpt(after_snap),
+                before_full=make_full_snapshot(before_snap),
+                after_full=make_full_snapshot(after_snap),
+                metadata={"changes": all_changes, "surfaces": surfaces},
+            )
+
         return FaultOutcome(applied=False, payload=message)

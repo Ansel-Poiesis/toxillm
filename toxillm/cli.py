@@ -1,7 +1,9 @@
-"""Typer CLI entry point for ToxiLLM v2.1 (lazy-imported subcommands for fast startup)."""
+"""Typer CLI entry point for ToxiLLM v3.0 (lazy-imported subcommands for fast startup)."""
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -13,7 +15,7 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     name="toxillm",
-    help="ToxiLLM v2.1 — Toxiproxy for LLMs & MCP（多协议语义背叛混沌代理、VCR 录播与护栏审计）。",
+    help="ToxiLLM v3.0 — Toxiproxy for LLMs & MCP（多协议语义背叛混沌代理、VCR 录播、SARIF 2.1.0 与韧性棘轮）。",
     no_args_is_help=True,
 )
 
@@ -94,28 +96,41 @@ def _format_rule_schedule(rule: Any) -> str:
 
 @app.command("list-faults")
 def list_faults() -> None:
-    """列出全部已注册的语义与协议混沌故障注入器（含第三方 entry_points 插件）。"""
+    """列出全部已注册的语义与协议混沌故障注入器（含 OWASP ASI/MCP 映射与第三方插件）。"""
     from rich.table import Table
 
     from toxillm.faults import default_registry
+    from toxillm.redaction import owasp_for_fault
 
     console = _console()
     table = Table(
-        title="ToxiLLM 已注册故障注入器清单（Registered Faults）",
+        title="ToxiLLM v3.0 已注册故障注入器清单（Registered Faults）",
         show_lines=True,
         expand=True,
     )
     table.add_column("Fault Type", style="bold cyan", ratio=2, overflow="fold")
     table.add_column("名称 / 来源", style="bold", ratio=2, overflow="fold")
+    table.add_column("OWASP ASI / MCP", style="yellow", ratio=2, overflow="fold")
     table.add_column("支持阶段 / 流式语义", style="green", ratio=2, overflow="fold")
-    table.add_column("机制说明", ratio=5, overflow="fold")
+    table.add_column("机制说明", ratio=4, overflow="fold")
 
     for meta in default_registry.list_metadata():
         stream_tag = "stream=True 支持" if meta.supports_streaming_semantics else "传输层流式破坏"
         source = default_registry.get_source(meta.fault_type)
+        asi_default, mcp_default, sev_default = owasp_for_fault(meta.fault_type)
+        asi = list(meta.owasp_asi) if meta.owasp_asi else asi_default
+        mcp = list(meta.owasp_mcp) if meta.owasp_mcp else mcp_default
+        sev = meta.severity or sev_default
+        owasp_lines: list[str] = []
+        if asi:
+            owasp_lines.append("ASI: " + ", ".join(asi))
+        if mcp:
+            owasp_lines.append("MCP: " + ", ".join(mcp))
+        owasp_lines.append(f"[dim]severity={sev}[/dim]")
         table.add_row(
             meta.fault_type,
             f"{meta.title}\n[magenta]{meta.category}[/magenta] [dim]({source})[/dim]",
+            "\n".join(owasp_lines),
             f"{', '.join(meta.supported_stages)}\n[dim]{stream_tag}[/dim]",
             meta.description,
         )
@@ -213,8 +228,18 @@ def run_proxy(
         envvar="TOXILLM_MAX_EVENTS",
         help="内存中保留的最大事件环形缓冲条数（默认 10000，防长跑 OOM）",
     ),
+    allow_insecure_remote: bool = typer.Option(
+        False,
+        "--allow-insecure-remote",
+        help="显式允许在未配置 --control-token 时绑定非 loopback 地址（高风险，默认拒绝）",
+    ),
+    no_redact: bool = typer.Option(
+        False,
+        "--no-redact",
+        help="禁用默认敏感凭证脱敏（仅限离线隔离调试）",
+    ),
 ) -> None:
-    """启动多协议混沌反向代理服务（OpenAI Chat/Responses + Anthropic + /mcp + /_toxi/ui）。"""
+    """启动多协议混沌反向代理服务（OpenAI Chat/Responses + Anthropic + Gemini + /mcp + /_toxi/ui）。"""
     import uvicorn
 
     from toxillm.models import ChaosScenario, UpstreamMode
@@ -222,6 +247,24 @@ def run_proxy(
     from toxillm.scenario import load_scenario
 
     console = _console()
+    effective_token = (control_token or "").strip() or None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        if not effective_token and not allow_insecure_remote:
+            typer.echo(
+                f"SECURITY ERROR: Refusing to bind unauthenticated ToxiLLM proxy to non-loopback host '{host}'. "
+                "Provide --control-token (or TOXILLM_CONTROL_TOKEN), or explicitly pass --allow-insecure-remote.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        console.print(
+            f"[bold yellow]SECURITY WARNING:[/bold yellow] Binding ToxiLLM proxy to non-loopback host '{host}'. "
+            + (
+                "Control plane is protected by --control-token."
+                if effective_token
+                else "Unauthenticated remote binding explicitly overridden via --allow-insecure-remote."
+            )
+        )
+
     scenario_path = scenario or _default_scenario_path()
     if scenario_path.exists():
         loaded = load_scenario(scenario_path)
@@ -236,16 +279,6 @@ def run_proxy(
     elif upstream_url:
         resolved_mode = "forward"
 
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        console.print(
-            f"[bold yellow]SECURITY WARNING:[/bold yellow] Binding ToxiLLM proxy to non-loopback host '{host}'. "
-            + (
-                "Control plane is protected by --control-token."
-                if control_token
-                else "Consider setting --control-token to protect /_toxi/* control APIs."
-            )
-        )
-
     fastapi_app = create_app(
         loaded,
         upstream_url=upstream_url,
@@ -255,14 +288,15 @@ def run_proxy(
         event_log_path=event_log,
         trace_log_path=trace_out,
         mcp_upstream_url=mcp_upstream,
-        control_token=control_token,
+        control_token=effective_token,
         upstream_timeout=upstream_timeout,
         max_events=max_events,
+        redact=not no_redact,
     )
     console.print(
-        f"[bold cyan]ToxiLLM Proxy v2.1[/bold cyan] listening on [bold]http://{host}:{port}[/bold] "
+        f"[bold cyan]ToxiLLM Proxy v3.0[/bold cyan] listening on [bold]http://{host}:{port}[/bold] "
         f"(scenario=[green]{loaded.name}[/green], mode=[yellow]{fastapi_app.state.upstream_mode}[/yellow], "
-        f"timeout={upstream_timeout:.0f}s)\n"
+        f"redact={'on' if not no_redact else 'off'}, timeout={upstream_timeout:.0f}s)\n"
         f"  Live Observer UI: [cyan]http://{host}:{port}/_toxi/ui[/cyan]"
     )
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
@@ -338,6 +372,7 @@ def run_demo(
         save_html_report,
         save_json_report,
         save_junit_xml,
+        save_sarif_report,
     )
 
     console = _console()
@@ -361,12 +396,14 @@ def run_demo(
     json_path = save_json_report(report, output_dir / "resilience_report.json")
     html_path = save_html_report(report, output_dir / "resilience_report.html")
     junit_path = save_junit_xml(report, output_dir / "resilience_junit.xml")
+    sarif_path = save_sarif_report(report, output_dir / "resilience_report.sarif.json")
 
     console.print()
     console.print("[bold green]报告与产物已导出：[/bold green]")
     console.print(f"  - HTML 可视化报告: [cyan]{html_path.resolve()}[/cyan]")
     console.print(f"  - JSON 机器可读报告: [cyan]{json_path.resolve()}[/cyan]")
     console.print(f"  - JUnit XML (CI): [cyan]{junit_path.resolve()}[/cyan]")
+    console.print(f"  - SARIF 2.1.0 (Code Scanning): [cyan]{sarif_path.resolve()}[/cyan]")
     console.print(f"  - JSONL 注入事件流: [cyan]{event_log_path.resolve()}[/cyan]")
     console.print(f"  - 真实代理会话轨迹: [cyan]{trace_path.resolve()}[/cyan]")
 
@@ -631,12 +668,22 @@ def diff_reports_cmd(
         "--fail-on-regression",
         help="用例退化、移除、未触发或输入类型改变时返回退出码 2",
     ),
+    html_out: Optional[Path] = typer.Option(
+        None,
+        "--html-out",
+        help="导出离线单文件 HTML 回归对比视图路径",
+    ),
+    json_out: Optional[Path] = typer.Option(
+        None,
+        "--json-out",
+        help="导出结构化 Diff JSON 路径",
+    ),
 ) -> None:
-    """对比两份韧性审计报告 JSON，识别护栏修复项与退化回归项。"""
+    """对比两份韧性审计报告 JSON，识别护栏修复项、覆盖缺口与退化回归项，支持离线 HTML Diff 导出。"""
     import json as _json
 
     from toxillm.models import ResilienceReport
-    from toxillm.reporter import diff_reports, render_diff_report
+    from toxillm.reporter import diff_reports, render_diff_report, save_diff_html_report
 
     console = _console()
     try:
@@ -651,6 +698,14 @@ def diff_reports_cmd(
         raise typer.BadParameter(str(exc), param_hint="report") from exc
     render_diff_report(diff, console=console)
 
+    if html_out is not None:
+        saved_html = save_diff_html_report(b_rep, a_rep, html_out, target_name=target)
+        console.print(f"[bold green]已导出离线 HTML Diff 报告：[/bold green][cyan]{saved_html.resolve()}[/cyan]")
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(_json.dumps(diff, ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[bold green]已导出 Diff JSON：[/bold green][cyan]{json_out.resolve()}[/cyan]")
+
     regressions = diff["regressions"]  # type: ignore[index]
     fixes = diff["fixes"]  # type: ignore[index]
     gaps = diff["coverage_gaps"]
@@ -660,6 +715,97 @@ def diff_reports_cmd(
     )
     if fail_on_regression and (regressions or gaps):
         raise typer.Exit(code=2)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON to ``path`` using same-directory temp file + os.replace."""
+    import json as _json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_json.dumps(payload, ensure_ascii=False, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+@app.command("ratchet")
+def ratchet_cmd(
+    baseline_json: Path = typer.Argument(..., exists=True, help="基线 ResilienceReport JSON 路径"),
+    current_json: Path = typer.Argument(..., exists=True, help="当前 ResilienceReport JSON 路径"),
+    target: Optional[str] = typer.Option(None, "--target", help="仅检查指定目标名称或唯一子串"),
+    min_score: float = typer.Option(
+        0.0,
+        "--min-score",
+        callback=_validate_min_score,
+        help="最低韧性评分门禁下限（0-100）",
+    ),
+    html_out: Optional[Path] = typer.Option(
+        None,
+        "--html-out",
+        help="可选导出离线 HTML 回归对比报告路径",
+    ),
+    update: bool = typer.Option(
+        False,
+        "--update",
+        help="当棘轮通过且韧性提升（得分上升或用例增加）时，原子更新基线 JSON",
+    ),
+) -> None:
+    """韧性棘轮门禁：严禁任何回归、覆盖缺口或目标降分，达标且提升时可原子推进基线。"""
+    import json as _json
+
+    from toxillm.models import ResilienceReport
+    from toxillm.redaction import redact_payload
+    from toxillm.reporter import ratchet_check, render_diff_report, save_diff_html_report
+
+    if update and target is not None:
+        raise typer.BadParameter(
+            "--update 不可与 --target 同时使用，请对完整报告更新基线以免覆盖未审计目标",
+            param_hint="--update",
+        )
+
+    console = _console()
+    try:
+        b_rep = ResilienceReport.model_validate(_json.loads(baseline_json.read_text(encoding="utf-8")))
+        c_rep = ResilienceReport.model_validate(_json.loads(current_json.read_text(encoding="utf-8")))
+        resolved_target: str | None = None
+        if target is not None:
+            resolved_target = _resolve_gate_target(b_rep.targets | c_rep.targets, target)
+            if resolved_target not in b_rep.targets:
+                raise typer.BadParameter("基线未包含该目标", param_hint="--target")
+        verdict = ratchet_check(b_rep, c_rep, target_name=resolved_target, min_score=min_score)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="report") from exc
+
+    render_diff_report(verdict["diff"], console=console)
+    if html_out is not None:
+        saved_html = save_diff_html_report(b_rep, c_rep, html_out, target_name=resolved_target)
+        console.print(f"[bold green]已导出离线 HTML Diff 报告：[/bold green][cyan]{saved_html.resolve()}[/cyan]")
+
+    if not verdict["passed"]:
+        for reason in verdict["reasons"]:
+            typer.echo(f"RATCHET FAILED: {reason}", err=True)
+        raise typer.Exit(code=2)
+
+    if update and verdict["improved"]:
+        redacted = redact_payload(c_rep.model_dump(mode="json"), enabled=True)
+        _atomic_write_json(baseline_json, redacted)
+        console.print(
+            f"[bold green]RATCHET PASSED & UPDATED:[/bold green] 基线已原子推进至 [cyan]{baseline_json.resolve()}[/cyan]"
+        )
+    elif update:
+        console.print("[bold green]RATCHET PASSED:[/bold green] 无回归且无降分（当前与基线持平，基线保持不变）。")
+    else:
+        console.print("[bold green]RATCHET PASSED:[/bold green] 韧性棘轮校验通过（零回归、零缺口、零降分）。")
 
 
 @app.command("mcp")

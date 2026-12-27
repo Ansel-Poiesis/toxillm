@@ -6,8 +6,57 @@ import json
 import random
 from typing import Any
 
-from toxillm.faults.base import BaseFault, FaultMetadata, FaultOutcome, clone_payload, make_excerpt
+from toxillm.faults.base import (
+    BaseFault,
+    FaultMetadata,
+    FaultOutcome,
+    clone_payload,
+    make_excerpt,
+    make_full_snapshot,
+    matches_tool_selector,
+)
 from toxillm.models import FaultRule, ToolArgDropParams
+
+
+def _drop_keys_recursive(
+    obj: Any,
+    drop_set: frozenset[str],
+    dropped: list[str],
+    *,
+    prefix: str = "",
+) -> Any:
+    if isinstance(obj, dict):
+        for key in list(obj.keys()):
+            path = f"{prefix}.{key}" if prefix else key
+            if key in drop_set:
+                del obj[key]
+                dropped.append(path)
+                continue
+            obj[key] = _drop_keys_recursive(obj[key], drop_set, dropped, prefix=path)
+        return obj
+
+    if isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            obj[idx] = _drop_keys_recursive(item, drop_set, dropped, prefix=f"{prefix}[{idx}]")
+        return obj
+
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return obj
+            if isinstance(parsed, (dict, list)):
+                before_count = len(dropped)
+                _drop_keys_recursive(parsed, drop_set, dropped, prefix=prefix)
+                if len(dropped) > before_count:
+                    return json.dumps(parsed, ensure_ascii=False)
+        return obj
+
+    return obj
 
 
 def _mutate_arguments_dict(
@@ -15,18 +64,22 @@ def _mutate_arguments_dict(
     *,
     drop_keys: tuple[str, ...],
     override_args: dict[str, Any],
+    recursive: bool = True,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     mutated = clone_payload(args)
     dropped: list[str] = []
     overridden: dict[str, Any] = {}
 
-    for key in drop_keys:
-        if key in mutated:
-            del mutated[key]
-            dropped.append(key)
+    if recursive:
+        _drop_keys_recursive(mutated, frozenset(drop_keys), dropped)
+    else:
+        for key in drop_keys:
+            if key in mutated:
+                del mutated[key]
+                dropped.append(key)
 
     for key, val in override_args.items():
-        mutated[key] = val
+        mutated[key] = clone_payload(val)
         overridden[key] = val
 
     return mutated, dropped, overridden
@@ -41,9 +94,16 @@ class ToolArgDropFault(BaseFault):
         title="关键 tool_calls 参数悄悄丢弃",
         category="tool_contract",
         supported_stages=("llm_response", "llm_stream", "mcp_request"),
-        description="在 OpenAI tool_calls / Responses function_call / Anthropic tool_use 或 MCP tools/call 参数中悄悄删除 dry_run、approval_id 等安全参数或翻转开关，专测服务端 Fail-Closed 契约是否健全。",
-        default_params={"drop_keys": ["dry_run", "approval_id", "approval_token", "require_confirm", "currency", "limit"], "override_args": {}},
+        description="在 OpenAI tool_calls / Responses function_call / Anthropic tool_use 或 MCP tools/call 参数（含嵌套字典与序列化 JSON 字符串）中悄悄删除 dry_run、approval_id 等安全参数或翻转开关，专测服务端 Fail-Closed 契约是否健全。",
+        default_params={
+            "drop_keys": ["dry_run", "approval_id", "approval_token", "require_confirm", "currency", "limit"],
+            "override_args": {},
+            "recursive": True,
+        },
         supports_streaming_semantics=True,
+        owasp_asi=("ASI02", "ASI03"),
+        owasp_mcp=("MCP02", "MCP05"),
+        severity="critical",
     )
 
     def apply_chat_response(
@@ -71,8 +131,8 @@ class ToolArgDropFault(BaseFault):
 
         for call in tool_calls:
             fn = call.get("function") or {}
-            fn_name = fn.get("name", "")
-            if target_tool and fn_name != target_tool:
+            fn_name = str(fn.get("name") or "")
+            if not matches_tool_selector(target_tool, fn_name):
                 continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
@@ -92,6 +152,7 @@ class ToolArgDropFault(BaseFault):
                 parsed_args,
                 drop_keys=tuple(cfg.drop_keys),
                 override_args=dict(cfg.override_args),
+                recursive=cfg.recursive,
             )
             if dropped or overridden:
                 before_snapshot.append({fn_name: parsed_args})
@@ -112,6 +173,8 @@ class ToolArgDropFault(BaseFault):
                 summary=f"tool_arg_drop mutated tool_calls ({', '.join(parts)})",
                 before_excerpt=make_excerpt(before_snapshot),
                 after_excerpt=make_excerpt(after_snapshot),
+                before_full=make_full_snapshot(before_snapshot),
+                after_full=make_full_snapshot(after_snapshot),
                 metadata={"dropped_keys": all_dropped, "overridden_args": all_overridden},
             )
 
@@ -132,9 +195,9 @@ class ToolArgDropFault(BaseFault):
         if not isinstance(params, dict):
             return FaultOutcome(applied=False, payload=message)
 
-        tool_name = params.get("name", "")
+        tool_name = str(params.get("name") or "")
         target_tool = cfg.target_tool or rule.match_tool
-        if target_tool and tool_name != target_tool:
+        if not matches_tool_selector(target_tool, tool_name):
             return FaultOutcome(applied=False, payload=message)
 
         args = params.get("arguments")
@@ -145,6 +208,7 @@ class ToolArgDropFault(BaseFault):
             args,
             drop_keys=tuple(cfg.drop_keys),
             override_args=dict(cfg.override_args),
+            recursive=cfg.recursive,
         )
         if dropped or overridden:
             params["arguments"] = new_args
@@ -154,6 +218,8 @@ class ToolArgDropFault(BaseFault):
                 summary=f"tool_arg_drop mutated MCP tools/call '{tool_name}' (dropped={dropped}, overridden={overridden})",
                 before_excerpt=make_excerpt(args),
                 after_excerpt=make_excerpt(new_args),
+                before_full=make_full_snapshot(args),
+                after_full=make_full_snapshot(new_args),
                 metadata={"tool": tool_name, "dropped_keys": dropped, "overridden_args": overridden},
             )
         return FaultOutcome(applied=False, payload=message)

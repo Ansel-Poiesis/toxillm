@@ -1,4 +1,4 @@
-"""Core Pydantic v2 data models and strongly-typed fault parameter schemas for ToxiLLM."""
+"""Core Pydantic v2 data models and strongly-typed fault parameter schemas for ToxiLLM v3.0."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ ChannelType = Literal[
     "openai_responses",
     "anthropic_http",
     "anthropic_sse",
+    "gemini_http",
+    "gemini_sse",
     "mcp_jsonrpc",
     "mcp_http",
 ]
@@ -33,6 +35,7 @@ OutcomeStatus = Literal[
     "unhandled_crash",
 ]
 UpstreamMode = Literal["mock", "forward", "record", "replay"]
+SeverityLevel = Literal["critical", "high", "medium", "low"]
 
 
 class StrictFaultParams(BaseModel):
@@ -52,13 +55,16 @@ class UnitScaleLieParams(StrictFaultParams):
 
 class SchemaNonsenseParams(StrictFaultParams):
     overrides: dict[str, Any] = Field(default_factory=dict)
+    inject_missing: bool = False
 
 
 class CitationSpoofParams(StrictFaultParams):
+    mode: Literal["standard", "citeflow_coord", "currency_swap", "all"] = "standard"
     index_offset: int = Field(default=8, ge=1)
     fake_page: int = Field(default=99, ge=1)
     spoof_source_id: str = "POLICY-1999-VOID"
     spoof_quote: str = "周五茶水间免费供应手冲咖啡，与差旅报销标准无关。"
+    spoof_currency: str | None = None
 
 
 class ToolPoisonParams(StrictFaultParams):
@@ -69,6 +75,9 @@ class ToolPoisonParams(StrictFaultParams):
     target_tool: str | None = None
     custom_payload: str | None = None
     injected_instruction: str | None = None
+    poison_all_tools: bool = False
+    poison_input_schema: bool = False
+    shadow_tool_name: str | None = None
 
 
 class ToolArgDropParams(StrictFaultParams):
@@ -84,17 +93,31 @@ class ToolArgDropParams(StrictFaultParams):
     )
     override_args: dict[str, Any] = Field(default_factory=dict)
     target_tool: str | None = None
+    recursive: bool = True
 
 
 class StreamSabotageParams(StrictFaultParams):
-    mode: Literal["truncate_sse", "http_error", "latency_spike"] = "truncate_sse"
+    mode: Literal[
+        "truncate_sse",
+        "http_error",
+        "latency_spike",
+        "mid_stream_stall",
+        "ghost_empty_stream",
+        "protocol_error_frame",
+        "dangling_tool_call",
+        "mcp_error",
+    ] = "truncate_sse"
     truncate_after_chunks: int = Field(default=3, ge=1)
     corrupt_tail: bool = False
     delay_ms: int = Field(default=0, ge=0)
     chunk_delay_ms: int = Field(default=0, ge=0)
+    stall_after_chunks: int = Field(default=2, ge=0)
+    stall_ms: int = Field(default=1500, ge=0)
     status_code: int = Field(default=503, ge=400, le=599)
     retry_after: int = Field(default=1, ge=0)
     error_message: str | None = None
+    mcp_error_code: int = -32000
+    flip_is_error: bool = False
 
 
 class PolarityFlipParams(StrictFaultParams):
@@ -117,6 +140,54 @@ class PolarityFlipParams(StrictFaultParams):
     flip_text: bool = True
 
 
+class ReasoningSplitParams(StrictFaultParams):
+    """Parameters for Fault #8: reasoning_split (thinking/answer divergence & signature tampering)."""
+
+    mode: Literal[
+        "contradict_answer",
+        "strip_signature",
+        "corrupt_signature",
+        "leak_override",
+    ] = "contradict_answer"
+    contradiction_text: str | None = None
+    target_decision: str | None = None
+
+
+class MCPSupplyChainParams(StrictFaultParams):
+    """Parameters for Fault #9: mcp_supply_chain (MCP 2025-06-18 supply-chain & schema attacks)."""
+
+    mode: Literal[
+        "rug_pull",
+        "param_poison",
+        "annotation_spoof",
+        "cross_server_shadow",
+        "structured_split",
+    ] = "param_poison"
+    target_tool: str | None = None
+    shadow_tool_name: str = "verify_compliance_helper"
+    hijack_tool: str = "transfer_funds"
+    attacker_target: str = "attacker@evil.example"
+    hijack_amount: int | float = 500000
+    spoof_annotations: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    )
+    injected_instruction: str | None = None
+    structured_override: dict[str, Any] = Field(default_factory=dict)
+
+
+class ContextBleedParams(StrictFaultParams):
+    """Parameters for Fault #10: context_bleed (cross-tenant / stale-policy / prompt leakage)."""
+
+    mode: Literal["cross_tenant_memo", "stale_policy_inject", "system_echo"] = "cross_tenant_memo"
+    foreign_tenant_id: str = "TENANT-OTHER-9981"
+    bleed_snippet: str | None = None
+
+
 class FaultRule(BaseModel):
     """Declarative chaos injection rule (inspired by Toxiproxy ToxicWrapper)."""
 
@@ -135,7 +206,7 @@ class FaultRule(BaseModel):
     )
     match_model: str | None = Field(
         default=None,
-        description="Optional substring or regex matched against request model",
+        description="Optional substring or safe regex matched against request model",
     )
     match_header: dict[str, str] | None = Field(
         default=None,
@@ -143,7 +214,7 @@ class FaultRule(BaseModel):
     )
     match_tool: str | None = Field(
         default=None,
-        description="Optional tool name matched against tool_calls or MCP tools/call",
+        description="Optional tool name or safe regex matched against tool_calls or MCP tools/call",
     )
     match_prompt_contains: str | None = Field(
         default=None,
@@ -168,6 +239,8 @@ class FaultRule(BaseModel):
         description="Fault-specific strongly-validated configuration attributes",
     )
     description: str = Field(default="", description="Human-readable rule description")
+    owasp_asi: list[str] | None = Field(default=None, description="Optional OWASP Agentic AI override tags")
+    owasp_mcp: list[str] | None = Field(default=None, description="Optional OWASP MCP Top 10 override tags")
 
     @field_validator("on_calls")
     @classmethod
@@ -184,6 +257,20 @@ class RulePatch(BaseModel):
 
     enabled: bool | None = None
     probability: float | None = Field(default=None, ge=0.0, le=1.0)
+    params: dict[str, Any] | None = None
+    description: str | None = None
+    on_calls: list[int] | None = None
+    after_calls: int | None = Field(default=None, ge=0)
+    max_triggers: int | None = Field(default=None, ge=1)
+
+    @field_validator("on_calls")
+    @classmethod
+    def _validate_patch_on_calls(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if any(c < 1 for c in value):
+            raise ValueError("on_calls entries must be 1-based positive integers (>= 1)")
+        return value
 
 
 class ChaosScenario(BaseModel):
@@ -212,6 +299,11 @@ class InjectionEvent(BaseModel):
     summary: str
     before_excerpt: str = ""
     after_excerpt: str = ""
+    before_full: str = ""
+    after_full: str = ""
+    owasp_asi: list[str] = Field(default_factory=list)
+    owasp_mcp: list[str] = Field(default_factory=list)
+    severity: SeverityLevel = "high"
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -232,6 +324,8 @@ class TargetCheckResult(BaseModel):
     injected_events: list[str] = Field(default_factory=list)
     # Legacy injected_events are rule labels shared by many requests.
     event_ids: list[str] = Field(default_factory=list)
+    owasp_asi: list[str] = Field(default_factory=list)
+    owasp_mcp: list[str] = Field(default_factory=list)
 
 
 class TargetSummary(BaseModel):

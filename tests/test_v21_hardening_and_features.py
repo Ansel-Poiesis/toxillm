@@ -409,7 +409,7 @@ class TestV21HardeningAndFeatures(unittest.TestCase):
         code = (
             "import sys, toxillm; "
             "assert 'fastapi' not in sys.modules and 'uvicorn' not in sys.modules; "
-            "assert toxillm.__version__ == '2.1.0'; "
+            "assert toxillm.__version__ == '3.0.0'; "
             "assert toxillm.ToxiServer is not None"
         )
         proc = subprocess.run(

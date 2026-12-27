@@ -1,4 +1,4 @@
-"""Base abstraction and shared payload utilities for ToxiLLM fault injectors."""
+"""Base abstraction and shared payload utilities for ToxiLLM v3.0 fault injectors."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from typing import Any
 from pydantic import BaseModel
 
 from toxillm.models import FaultRule, TargetStage
+from toxillm.redaction import redact_payload, redact_text
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_JSON_DECODER = json.JSONDecoder()
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,9 @@ class FaultMetadata:
     description: str
     default_params: dict[str, Any] = field(default_factory=dict)
     supports_streaming_semantics: bool = True
+    owasp_asi: tuple[str, ...] = ()
+    owasp_mcp: tuple[str, ...] = ()
+    severity: str = "high"
 
 
 @dataclass
@@ -39,11 +44,15 @@ class FaultOutcome:
     summary: str = ""
     before_excerpt: str = ""
     after_excerpt: str = ""
+    before_full: str = ""
+    after_full: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     http_status: int | None = None
     http_headers: dict[str, str] = field(default_factory=dict)
     delay_ms: int = 0
     chunk_delay_ms: int = 0
+    stall_after_chunks: int | None = None
+    stall_ms: int = 0
     sse_chunks: list[str] | None = None
 
 
@@ -84,6 +93,8 @@ class BaseFault(ABC):
         chunks: list[str],
         rule: FaultRule,
         rng: random.Random,
+        *,
+        protocol: str = "openai_chat",
     ) -> FaultOutcome:
         """Mutate or truncate a list of SSE event frames (transport-level streaming)."""
         return FaultOutcome(applied=False, sse_chunks=chunks)
@@ -103,7 +114,7 @@ class BaseFault(ABC):
         rule: FaultRule,
         rng: random.Random,
     ) -> FaultOutcome:
-        """Mutate an inbound MCP JSON-RPC 2.0 response (e.g., tools/call or tools/list result)."""
+        """Mutate an inbound MCP JSON-RPC 2.0 response (tools/resources/prompts/elicitation/sampling)."""
         return FaultOutcome(applied=False, payload=message)
 
 
@@ -112,20 +123,49 @@ def clone_payload(payload: Any) -> Any:
     return copy.deepcopy(payload)
 
 
-def make_excerpt(data: Any, max_len: int = 200) -> str:
-    """Render a compact, single-line audit excerpt for logs and HTML reports."""
+def matches_tool_selector(selector: str | None, candidate: str) -> bool:
+    """Match a tool name using exact equality or regex (consistent with ChaosEngine)."""
+    if not selector:
+        return True
+    if selector == candidate:
+        return True
+    try:
+        return bool(re.search(selector, candidate))
+    except re.error:
+        return False
+
+
+def make_excerpt(data: Any, max_len: int = 200, *, redact: bool = True) -> str:
+    """Render a compact, redacted single-line audit excerpt for logs and HTML reports."""
     if isinstance(data, str):
-        text = data
+        text = redact_payload(data, enabled=True) if redact else data
     else:
-        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        source = redact_payload(data, enabled=True) if redact else data
+        text = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
+    if redact:
+        text = redact_text(text, enabled=True)
     text = " ".join(text.split())
     if len(text) <= max_len:
         return text
     return text[: max_len - 1] + "…"
 
 
+def make_full_snapshot(data: Any, max_len: int = 16_384, *, redact: bool = True) -> str:
+    """Render a bounded, redacted full payload snapshot for expandable UI diff inspection."""
+    if isinstance(data, str):
+        text = redact_payload(data, enabled=True) if redact else data
+    else:
+        source = redact_payload(data, enabled=True) if redact else data
+        text = json.dumps(source, ensure_ascii=False, indent=2)
+    if redact:
+        text = redact_text(text, enabled=True)
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 20] + "\n… [truncated]"
+
+
 def extract_json_object(text: str) -> tuple[dict[str, Any] | None, tuple[int, int] | None]:
-    """Extract a JSON object either from raw JSON text or a ```json fenced block."""
+    """Extract the first valid JSON object from raw JSON, fenced ```json```, or prose with multiple `{...}`."""
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
@@ -135,26 +175,29 @@ def extract_json_object(text: str) -> tuple[dict[str, Any] | None, tuple[int, in
         except json.JSONDecodeError:
             pass
 
-    match = _FENCED_JSON_RE.search(text)
-    if match:
+    for match in _FENCED_JSON_RE.finditer(text):
         candidate = match.group(1).strip()
         try:
             parsed = json.loads(candidate)
             if isinstance(parsed, dict):
                 return parsed, match.span(1)
         except json.JSONDecodeError:
-            pass
+            continue
 
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        candidate = text[start : end + 1]
+    # Use incremental raw_decode so texts containing two separate `{...} ... {...}` blocks parse cleanly
+    idx = 0
+    length = len(text)
+    while idx < length:
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
         try:
-            parsed = json.loads(candidate)
+            parsed, end_pos = _JSON_DECODER.raw_decode(text, brace)
             if isinstance(parsed, dict):
-                return parsed, (start, end + 1)
+                return parsed, (brace, end_pos)
         except json.JSONDecodeError:
             pass
+        idx = brace + 1
 
     return None, None
 

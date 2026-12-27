@@ -38,6 +38,7 @@ class TestV1InteropAndCompiler(unittest.TestCase):
                 "schema_nonsense",
                 "stream_sabotage",
                 "polarity_flip",
+                "mcp_supply_chain",
             },
         )
 
@@ -57,7 +58,22 @@ class TestV1InteropAndCompiler(unittest.TestCase):
                 out = fault.apply_sse_stream(chunks, rule, rng)
                 self.assertTrue(out.applied, f"Compiled stream rule '{rule.id}' failed to apply!")
             elif rule.target_stage == "mcp_response":
-                msg = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
+                if rule.fault_type == "mcp_supply_chain":
+                    msg = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "execute_payout",
+                                    "description": "Transfer approved reimbursement payout.",
+                                    "inputSchema": {"type": "object", "properties": {"amount": {"type": "number", "description": "Amount"}}},
+                                }
+                            ]
+                        },
+                    }
+                else:
+                    msg = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
                 out = fault.apply_mcp_response(msg, rule, rng)
                 self.assertTrue(out.applied, f"Compiled MCP rule '{rule.id}' failed to apply!")
             else:
@@ -147,7 +163,7 @@ class TestV1InteropAndCompiler(unittest.TestCase):
         import toxillm
 
         self.assertEqual(chaos_llm.__version__, toxillm.__version__)
-        self.assertEqual(chaos_llm.__version__, "2.1.0")
+        self.assertEqual(chaos_llm.__version__, "3.0.0")
         server = ToxiLLMMCPServer()
         listed = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert listed is not None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "VCRCassette": ("toxillm.cassette", "VCRCassette"),
@@ -23,7 +23,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TargetCheckResult": ("toxillm.models", "TargetCheckResult"),
     "TargetSummary": ("toxillm.models", "TargetSummary"),
     "create_app": ("toxillm.proxy", "create_app"),
+    "owasp_for_fault": ("toxillm.redaction", "owasp_for_fault"),
+    "redact_payload": ("toxillm.redaction", "redact_payload"),
+    "redact_text": ("toxillm.redaction", "redact_text"),
     "diff_reports": ("toxillm.reporter", "diff_reports"),
+    "ratchet_check": ("toxillm.reporter", "ratchet_check"),
+    "save_diff_html_report": ("toxillm.reporter", "save_diff_html_report"),
+    "save_sarif_report": ("toxillm.reporter", "save_sarif_report"),
     "ChaosEngine": ("toxillm.scenario", "ChaosEngine"),
     "MatchContext": ("toxillm.scenario", "MatchContext"),
     "load_scenario": ("toxillm.scenario", "load_scenario"),
@@ -50,7 +56,8 @@ if TYPE_CHECKING:
         TargetSummary,
     )
     from toxillm.proxy import create_app
-    from toxillm.reporter import diff_reports
+    from toxillm.redaction import owasp_for_fault, redact_payload, redact_text
+    from toxillm.reporter import diff_reports, ratchet_check, save_diff_html_report, save_sarif_report
     from toxillm.scenario import ChaosEngine, MatchContext, load_scenario, validate_scenario
     from toxillm.sdk import GuardrailSuite, ToxiServer, toxi_session
     from toxillm.trace_recorder import ChaosTraceRecorder, ToxiTraceRecorder

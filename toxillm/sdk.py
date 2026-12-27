@@ -26,7 +26,15 @@ from toxillm.models import (
     UpstreamMode,
 )
 from toxillm.proxy import create_app
-from toxillm.reporter import build_report, require_cases, save_html_report, save_json_report, save_junit_xml
+from toxillm.redaction import owasp_for_fault
+from toxillm.reporter import (
+    build_report,
+    require_cases,
+    save_html_report,
+    save_json_report,
+    save_junit_xml,
+    save_sarif_report,
+)
 from toxillm.scenario import ChaosEngine, load_scenario
 
 
@@ -60,6 +68,7 @@ class ToxiServer:
         control_token: str | None = None,
         upstream_timeout: float = 300.0,
         max_events: int = 10_000,
+        redact: bool = True,
     ) -> None:
         if scenario is None:
             loaded = ChaosScenario(name="sdk-session", description="Runtime ToxiLLM SDK session")
@@ -70,8 +79,13 @@ class ToxiServer:
 
         self.host = host
         self.port = port or _find_free_port(host)
-        self.engine = ChaosEngine(loaded, event_log_path=event_log_path, max_events=max_events)
-        self.mcp_proxy = MCPChaosProxy(self.engine, channel="mcp_http")
+        self.engine = ChaosEngine(
+            loaded,
+            event_log_path=event_log_path,
+            max_events=max_events,
+            redact=redact,
+        )
+        self.mcp_proxy = MCPChaosProxy(self.engine, channel="mcp_http", redact=redact)
         self.app = create_app(
             loaded,
             upstream_url=upstream_url,
@@ -84,6 +98,7 @@ class ToxiServer:
             control_token=control_token,
             upstream_timeout=upstream_timeout,
             max_events=max_events,
+            redact=redact,
             engine=self.engine,
             mcp_proxy=self.mcp_proxy,
         )
@@ -103,6 +118,11 @@ class ToxiServer:
     def anthropic_base_url(self) -> str:
         """Anthropic SDK compatible ``base_url`` (e.g. ``http://127.0.0.1:xxxxx``)."""
         return self.origin
+
+    @property
+    def gemini_base_url(self) -> str:
+        """Google Gemini SDK compatible ``base_url`` (e.g. ``http://127.0.0.1:xxxxx/v1beta``)."""
+        return f"{self.origin}/v1beta"
 
     @property
     def mcp_url(self) -> str:
@@ -268,6 +288,7 @@ class GuardrailSuite:
             if len(new_events) != delta:
                 raise ValueError(f"Incomplete event history for {key!r}. Check engine reset or max_events.")
         applied = [e for e in new_events if e.applied and e.fault_type == fault_type and e.channel == channel]
+        owasp_asi, owasp_mcp, _severity = owasp_for_fault(fault_type)
 
         res = TargetCheckResult(
             case_id=case_id,
@@ -283,6 +304,8 @@ class GuardrailSuite:
             latency_ms=latency_ms,
             injected_events=[f"{e.rule_id}:{e.fault_type}" for e in applied],
             event_ids=[e.event_id for e in applied],
+            owasp_asi=owasp_asi,
+            owasp_mcp=owasp_mcp,
         )
         require_cases([res])
         if (self.engine is not None or external_events is not None) and res.survived and not applied:
@@ -316,4 +339,5 @@ class GuardrailSuite:
             "json": save_json_report(report, out / "resilience_report.json"),
             "html": save_html_report(report, out / "resilience_report.html"),
             "junit": save_junit_xml(report, out / "resilience_junit.xml"),
+            "sarif": save_sarif_report(report, out / "resilience_report.sarif.json"),
         }

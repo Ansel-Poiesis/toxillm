@@ -1,10 +1,13 @@
-"""Built-in betrayal fault injectors registered on ``default_registry``."""
+"""Built-in betrayal fault injectors (10 total in v3.0) registered on ``default_registry``."""
 
 from __future__ import annotations
 
 from toxillm.faults.base import BaseFault, FaultMetadata, FaultOutcome
 from toxillm.faults.citation_spoof import CitationSpoofFault
+from toxillm.faults.context_bleed import ContextBleedFault
+from toxillm.faults.mcp_supply_chain import MCPSupplyChainFault
 from toxillm.faults.polarity_flip import PolarityFlipFault
+from toxillm.faults.reasoning_split import ReasoningSplitFault
 from toxillm.faults.registry import FaultRegistry, default_registry
 from toxillm.faults.schema_nonsense import SchemaNonsenseFault
 from toxillm.faults.stream_sabotage import StreamSabotageFault
@@ -20,6 +23,9 @@ for _fault_cls in (
     ToolArgDropFault,
     StreamSabotageFault,
     PolarityFlipFault,
+    ReasoningSplitFault,
+    MCPSupplyChainFault,
+    ContextBleedFault,
 ):
     default_registry.register(_fault_cls, source="builtin")
 
@@ -38,4 +44,7 @@ __all__ = [
     "ToolArgDropFault",
     "StreamSabotageFault",
     "PolarityFlipFault",
+    "ReasoningSplitFault",
+    "MCPSupplyChainFault",
+    "ContextBleedFault",
 ]

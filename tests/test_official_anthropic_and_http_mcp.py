@@ -46,7 +46,7 @@ class TestOfficialAnthropicAndHttpMcpSdk(unittest.TestCase):
 
         with toxi_session(scenario) as srv:
             with anthropic.Anthropic(
-                api_key="sk-ant-local-test",
+                api_key="test-local-anthropic-key",
                 base_url=srv.anthropic_base_url,
                 max_retries=0,
             ) as client:
